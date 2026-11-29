@@ -132,23 +132,10 @@ export function walkChain(rows: LedgerRow[]): VerifierReport {
  * Returns them as plain objects so `walkChain` can be used without a db dep.
  */
 async function fetchRowsFromDb(): Promise<LedgerRow[]> {
-  // Dynamically import pg so the script file compiles even when pg is absent
-  // in environments that only run unit tests.
-  const { Pool } = await import("pg");
-
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) {
-    throw new Error(
-      "DATABASE_URL is not set. " +
-        "Export it before running this script, e.g.:\n" +
-        "  DATABASE_URL=postgres://user:pass@localhost/db tsx src/scripts/verify-redemption-chain.ts",
-    );
-  }
-
-  const pool = new Pool({ connectionString: databaseUrl });
+  const { query, closePool } = await import("../db/connection.js");
 
   try {
-    const { rows } = await pool.query<{
+    const { rows } = await query<{
       redemption_id: string;
       entry_hash: string;
       prev_hash: string | null;
@@ -167,7 +154,7 @@ async function fetchRowsFromDb(): Promise<LedgerRow[]> {
       created_at: r.created_at,
     }));
   } finally {
-    await pool.end();
+    await closePool();
   }
 }
 

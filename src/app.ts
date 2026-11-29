@@ -563,8 +563,8 @@ export function createApp(options: AppFactoryOptions = {}) {
 
   async function tryGetPool(): Promise<Pick<Pool, "query"> | null> {
     try {
-      const mod = await import("./db/pool.js");
-      return (mod.default || mod) as Pick<Pool, "query">;
+      const { getPool } = await import("./db/connection.js");
+      return getPool();
     } catch {
       return null;
     }

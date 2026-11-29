@@ -1,4 +1,4 @@
-import { query } from "../db/pool.js";
+import { query } from "../db/connection.js";
 
 const DEFAULT_RETENTION_DAYS = 30;
 

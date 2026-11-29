@@ -1,5 +1,6 @@
 import { jest } from "@jest/globals";
-import { Pool } from "pg";
+import type { Pool } from "pg";
+import { createTestPool } from "../../test/postgresFixture.js";
 import {
   SqlOutboxCompactionStore,
   compactOutboxOnce,
@@ -25,7 +26,7 @@ describe("SqlOutboxCompactionStore", () => {
   let store: SqlOutboxCompactionStore;
 
   beforeEach(() => {
-    pool = new Pool();
+    pool = createTestPool();
     querySpy = jest.spyOn(pool, "query");
     store = new SqlOutboxCompactionStore(pool);
     register.resetMetrics();

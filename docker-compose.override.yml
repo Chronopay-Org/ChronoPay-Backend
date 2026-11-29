@@ -20,7 +20,6 @@ services:
       - PORT=${PORT:-3001}
       - DEBUG=*
       - DATABASE_URL=postgres://chronopay:chronopay@postgres:5432/chronopay
-      - POSTGRESQL_URL=postgres://chronopay:chronopay@postgres:5432/chronopay
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=dev-only-insecure-jwt-secret-change-me
     depends_on:

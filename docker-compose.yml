@@ -44,7 +44,6 @@ services:
       - NODE_ENV=production
       # Dev-only defaults; override via a local .env file for anything real.
       - DATABASE_URL=postgresql://chronopay:chronopay_dev@postgres:5432/chronopay
-      - POSTGRESQL_URL=postgresql://chronopay:chronopay_dev@postgres:5432/chronopay
       - REDIS_URL=redis://redis:6379
       - JWT_SECRET=dev-only-insecure-jwt-secret-change-me
     depends_on:

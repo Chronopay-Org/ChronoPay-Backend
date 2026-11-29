@@ -10,7 +10,7 @@ import {
 type DbQuery = (text: string, params?: unknown[]) => Promise<QueryResult>;
 
 const defaultDbQuery: DbQuery = async (text, params) => {
-  const { query } = await import("../db/pool.js");
+  const { query } = await import("../db/connection.js");
   return query(text, params);
 };
 

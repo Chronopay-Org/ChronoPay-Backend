@@ -17,7 +17,7 @@ import { verifyJwt } from "../utils/jwt.js";
 import { defaultAuditLogger } from "./auditLogger.js";
 import { withSpan } from "../tracing/hooks.js";
 import { PgCheckoutSessionRepository } from "../modules/checkout/pg-checkout-session-repository.js";
-import { query } from "../db/pool.js";
+import { query } from "../db/connection.js";
 import {
   MockPaymentProvider,
   type PaymentProvider,

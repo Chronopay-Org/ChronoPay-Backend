@@ -2,7 +2,7 @@ import { jest, describe, it, expect, beforeEach } from "@jest/globals";
 import { KycSupplierNotFoundError } from "../kycProvider.js";
 
 const mockQuery = jest.fn() as any;
-jest.unstable_mockModule("../../db/pool.js", () => {
+jest.unstable_mockModule("../../db/connection.js", () => {
   return {
     query: mockQuery,
     default: { query: mockQuery },

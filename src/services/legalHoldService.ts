@@ -1,4 +1,4 @@
-import { query } from "../db/pool.js";
+import { query } from "../db/connection.js";
 
 export class LegalHoldService {
   static async addHold(subjectId: string, actor: string, reason: string, region: string = 'EEA'): Promise<void> {

@@ -1,4 +1,4 @@
-import { query as defaultQuery } from "../db/pool.js";
+import { query as defaultQuery } from "../db/connection.js";
 import type { QueryResult } from "pg";
 import type {
   PayoutQuarantineEntry,

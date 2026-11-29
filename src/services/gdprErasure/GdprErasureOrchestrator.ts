@@ -38,7 +38,12 @@
  */
 
 import crypto from "node:crypto";
-import pool from "../../db/pool.js";
+import {
+  applyTransactionQueryBudget,
+  getPool,
+  recordTransactionBudgetBreach,
+} from "../../db/connection.js";
+import { getQueryBudgetContext } from "../../db/queryBudgetContext.js";
 import type { PoolClient } from "pg";
 import { LegalHoldService } from "../legalHoldService.js";
 import { AuditLogger, defaultAuditLogger } from "../auditLogger.js";
@@ -119,7 +124,7 @@ export class GdprErasureOrchestrator {
     /** Override the event log (e.g. for testing). */
     eventLog?: ErasureEventLog;
   }) {
-    this.pool = opts?.pool ?? (pool as unknown as DbPool);
+    this.pool = opts?.pool ?? { connect: () => getPool().connect() };
     this.legalHold = opts?.legalHold ?? LegalHoldService;
     this.auditLogger = opts?.auditLogger ?? defaultAuditLogger;
     this.getGraph = opts?.getGraph ?? getSortedGraph;
@@ -160,10 +165,15 @@ export class GdprErasureOrchestrator {
     // ── Obtain transaction client ─────────────────────────────────────────────
     const client = await this.pool.connect();
     const tableResults: TableTombstoneResult[] = [];
+    const budget = getQueryBudgetContext();
+    let transactionOpen = false;
+    let clientReleased = false;
 
     try {
-      if (!dryRun) {
+      if (!dryRun || (budget && !budget.breached)) {
         await client.query("BEGIN");
+        transactionOpen = true;
+        await applyTransactionQueryBudget(client);
       }
 
       // ── Walk the FK graph ───────────────────────────────────────────────────
@@ -201,6 +211,17 @@ export class GdprErasureOrchestrator {
         requestedBy,
       };
 
+      // A dry-run receipt uses a separate query. Release the planning client first
+      // so a pool with max=1 still has a client available for that write.
+      if (dryRun) {
+        if (transactionOpen) {
+          await client.query("COMMIT");
+          transactionOpen = false;
+        }
+        clientReleased = true;
+        client.release();
+      }
+
       // Write receipt — within transaction for live runs, outside for dry-runs.
       const eventLog: ErasureEventLog =
         this._eventLogOverride ??
@@ -209,8 +230,9 @@ export class GdprErasureOrchestrator {
       await eventLog.writeReceipt(receipt);
 
       // ── Commit ───────────────────────────────────────────────────────────────
-      if (!dryRun) {
+      if (transactionOpen) {
         await client.query("COMMIT");
+        transactionOpen = false;
       }
 
       await this.auditLogger.log(
@@ -230,7 +252,8 @@ export class GdprErasureOrchestrator {
 
       return { receipt, tableResults };
     } catch (error) {
-      if (!dryRun) {
+      if (transactionOpen) {
+        recordTransactionBudgetBreach(error);
         try {
           await client.query("ROLLBACK");
         } catch {
@@ -253,7 +276,7 @@ export class GdprErasureOrchestrator {
 
       throw error;
     } finally {
-      client.release();
+      if (!clientReleased) client.release();
     }
   }
 }

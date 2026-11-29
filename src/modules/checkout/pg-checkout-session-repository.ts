@@ -1,5 +1,5 @@
 import { CheckoutSession, CheckoutSessionStatus } from "../../types/checkout.js";
-import { query as defaultQuery } from "../../db/pool.js";
+import { query as defaultQuery } from "../../db/connection.js";
 import { QueryResult } from "pg";
 
 type QueryFn = (text: string, params?: unknown[]) => Promise<QueryResult>;

@@ -18,7 +18,7 @@ import {
   SqlQuotaStore,
   type QuotaStore,
 } from "../services/partnerQuotaService.js";
-import { getPool } from "../db/connection.js";
+import { query } from "../db/connection.js";
 import { logger } from "../utils/logger.js";
 import { configService } from "../config/config.service.js";
 import { partnerQuotaCheckFailures } from "../metrics.js";
@@ -27,7 +27,7 @@ const QUOTA_RETRY_AFTER_SECONDS = 30;
 
 export type QuotaStoreFactory = () => QuotaStore;
 
-let storeFactory: QuotaStoreFactory = () => new SqlQuotaStore(getPool());
+let storeFactory: QuotaStoreFactory = () => new SqlQuotaStore({ query });
 let store: QuotaStore | null = null;
 
 /** Returns the process-wide quota store, creating it on first use. */

@@ -20,7 +20,7 @@
  */
 
 import type { PoolClient } from "pg";
-import { query } from "../../db/pool.js";
+import { query } from "../../db/connection.js";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 

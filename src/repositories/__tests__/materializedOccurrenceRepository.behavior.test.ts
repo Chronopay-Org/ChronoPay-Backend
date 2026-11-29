@@ -1,4 +1,4 @@
-import { jest, describe, it, expect, beforeEach } from "@jest/globals";
+import { jest, describe, it, expect, beforeEach, afterEach } from "@jest/globals";
 
 // ── Mock setup (must happen before the module under test is imported) ─────────
 
@@ -7,10 +7,7 @@ const mockClientQuery = jest.fn() as jest.Mock<any>;
 const mockRelease = jest.fn() as jest.Mock<any>;
 const mockConnect = jest.fn() as jest.Mock<any>;
 
-jest.unstable_mockModule("../../db/pool.js", () => ({
-  query: mockPoolQuery,
-  default: { connect: mockConnect, query: mockPoolQuery },
-}));
+const { _setPoolFactory, _resetPoolFactory, closePool } = await import("../../db/connection.js");
 
 const { PgMaterializedOccurrenceRepository } =
   await import("../materializedOccurrenceRepository.js");
@@ -45,7 +42,18 @@ describe("PgMaterializedOccurrenceRepository – bulkUpsert behavior", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockConnect.mockResolvedValue(fakeClient());
+    _setPoolFactory(() => ({
+      connect: mockConnect,
+      query: mockPoolQuery,
+      on: jest.fn(),
+      end: jest.fn(),
+    }) as unknown as import("pg").Pool);
     repo = new PgMaterializedOccurrenceRepository();
+  });
+
+  afterEach(async () => {
+    await closePool();
+    _resetPoolFactory();
   });
 
   // ── transaction lifecycle ───────────────────────────────────────────────────

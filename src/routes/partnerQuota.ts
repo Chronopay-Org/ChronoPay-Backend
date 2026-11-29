@@ -13,7 +13,7 @@
 
 import { Router, Request, Response } from "express";
 import { getQuotaStatus, SqlQuotaStore } from "../services/partnerQuotaService.js";
-import { getPool } from "../db/connection.js";
+import { query } from "../db/connection.js";
 
 const router = Router();
 
@@ -81,8 +81,7 @@ router.get("/quota", async (req: Request, res: Response) => {
       });
     }
 
-    const pool = getPool();
-    const store = new SqlQuotaStore(pool);
+    const store = new SqlQuotaStore({ query });
     const status = await getQuotaStatus(tokenId, store);
 
     res.json({

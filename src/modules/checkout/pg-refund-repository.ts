@@ -1,4 +1,4 @@
-import { query as defaultQuery } from "../../db/pool.js";
+import { query as defaultQuery } from "../../db/connection.js";
 import { QueryResult } from "pg";
 import { RefundEntry, RefundEntryStatus, CreateRefundRequest } from "../../types/refund.js";
 
