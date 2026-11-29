@@ -18,7 +18,7 @@
  */
 
 import type { QueryResult } from "pg";
-import { query as defaultQuery } from "../../db/pool.js";
+import { query as defaultQuery } from "../../db/connection.js";
 import type { CancellationReversalEntry } from "../../types/cancellationReversal.js";
 import {
   CancellationReversalIdempotencyConflictError,

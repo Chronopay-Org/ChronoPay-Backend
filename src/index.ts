@@ -5,7 +5,6 @@ import { escrowMigrationState } from "./services/escrowMigrationState.js";
 import { logger } from "./utils/logger.js";
 import { ApplicationLifecycle, registerShutdownSignals } from "./lifecycle.js";
 import { closePool } from "./db/connection.js";
-import { closePool as closeLegacyPool } from "./db/pool.js";
 import { closeRedisClient } from "./cache/redisClient.js";
 import { stopScheduler } from "./scheduler/reminderScheduler.js";
 import { runRefundableHoldSweeper } from "./scheduler/refundableHoldSweeper.js";
@@ -16,7 +15,6 @@ const config = loadEnvConfig();
 const lifecycle = new ApplicationLifecycle(
   [
     { name: "database", close: closePool },
-    { name: "legacy-database", close: closeLegacyPool },
     { name: "redis", close: closeRedisClient },
   ],
   Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 30_000),

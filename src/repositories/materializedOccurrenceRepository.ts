@@ -8,7 +8,7 @@ import type {
 type DbQuery = (text: string, params?: unknown[]) => Promise<QueryResult>;
 
 const defaultDbQuery: DbQuery = async (text, params) => {
-  const { query } = await import("../db/pool.js");
+  const { query } = await import("../db/connection.js");
   return query(text, params);
 };
 
@@ -33,19 +33,14 @@ export class PgMaterializedOccurrenceRepository
   constructor(private readonly dbQuery: DbQuery = defaultDbQuery) {}
 
   async bulkUpsert(input: BulkUpsertOccurrenceInput): Promise<MaterializedOccurrence[]> {
-    const client = await this.getClient();
-
-    try {
-      // Wrap DELETE + INSERT in a transaction for atomicity
-      await client.query("BEGIN");
-
+    const { withTransaction } = await import("../db/connection.js");
+    return withTransaction(async (client) => {
       // Delete all current occurrences for this series
       await client.query(`DELETE FROM materialized_occurrences WHERE series_id = $1`, [
         input.seriesId,
       ]);
 
       if (input.occurrenceDates.length === 0) {
-        await client.query("COMMIT");
         return [];
       }
 
@@ -73,18 +68,8 @@ export class PgMaterializedOccurrenceRepository
         values,
       );
 
-      await client.query("COMMIT");
       return result.rows.map((row) => this.mapRow(row));
-    } catch (err) {
-      try {
-        await client.query("ROLLBACK");
-      } catch (_rollbackErr) {
-        // Silently ignore rollback failures; re-throw the original error below
-      }
-      throw err;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async findBySeriesId(
@@ -127,11 +112,6 @@ export class PgMaterializedOccurrenceRepository
       [seriesId],
     );
     return result.rowCount ?? 0;
-  }
-
-  private async getClient() {
-    const { default: pool } = await import("../db/pool.js");
-    return pool.connect();
   }
 
   private mapRow(row: any): MaterializedOccurrence {

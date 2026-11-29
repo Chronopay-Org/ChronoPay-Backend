@@ -7,49 +7,23 @@
  *  - `initDB()` must wrap connection failures with a deterministic message
  *  - the query wrapper must translate a statement_timeout cancellation (57014)
  *    into a `QueryBudgetExceededError`, and must NOT mislabel other failures
- *
- * This project runs Jest in ESM mode, where `jest.mock()` cannot intercept
- * static imports, so the metrics/logger-heavy connection layer is replaced with
- * `jest.unstable_mockModule()` and the module under test is loaded dynamically.
  */
-
-import { jest, describe, it, expect, beforeAll, afterEach } from "@jest/globals";
-import type { PoolClient, QueryResult, Pool } from "pg";
-
-type ClosePool = () => Promise<void>;
-type InitDB = () => Promise<void>;
-type Query = (text: string, params?: unknown[]) => Promise<QueryResult>;
-type RunWithQueryBudget = <T>(
-  context: { budgetMs: number; totalSqlTimeMs: number; route: string; breached: boolean },
-  fn: () => T | Promise<T>,
-) => T;
+import { jest, describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import type { Pool, PoolClient, QueryResult } from "pg";
+import { createTestPool } from "../../../test/postgresFixture.js";
+import { _setPoolFactory, _resetPoolFactory, closePool as closeSharedPool, getPool } from "../../db/connection.js";
+import { closePool, getPool as getLegacyPool, initDB, query } from "../../db/pool.js";
+import { runWithQueryBudget } from "../../db/queryBudgetContext.js";
+import { queryBudgetBreaches } from "../../metrics.js";
 
 let pool: Pool;
-let closePool: ClosePool;
-let initDB: InitDB;
-let query: Query;
-let runWithQueryBudget: RunWithQueryBudget;
 let recordBudgetBreach: jest.Mock;
 
-jest.unstable_mockModule("../../db/connection.js", () => ({
-  _recordBudgetBreach: jest.fn(),
-  isStatementTimeoutError: (error: unknown) =>
-    error instanceof Error && (error as { code?: string }).code === "57014",
-  getPool: () => pool,
-  _setPoolFactory: jest.fn(),
-}));
-
-beforeAll(async () => {
-  const poolModule = await import("../../db/pool.js");
-  const budgetModule = await import("../../db/queryBudgetContext.js");
-  const connectionModule = await import("../../db/connection.js");
-
-  pool = poolModule.default;
-  closePool = poolModule.closePool;
-  initDB = poolModule.initDB;
-  query = poolModule.query;
-  runWithQueryBudget = budgetModule.runWithQueryBudget as RunWithQueryBudget;
-  recordBudgetBreach = connectionModule._recordBudgetBreach as unknown as jest.Mock;
+beforeEach(() => {
+  pool = createTestPool();
+  _setPoolFactory(() => pool);
+  recordBudgetBreach = jest.fn();
+  jest.spyOn(queryBudgetBreaches, "labels").mockReturnValue({ inc: recordBudgetBreach });
 });
 
 const poolEnd = () => jest.spyOn(pool, "end") as unknown as jest.Mock;
@@ -59,18 +33,17 @@ function ok(rows: unknown[] = []): QueryResult {
   return { rows, rowCount: rows.length, command: "SELECT", oid: 0, fields: [] };
 }
 
-afterEach(() => {
+afterEach(async () => {
   jest.restoreAllMocks();
+  await closeSharedPool();
+  _resetPoolFactory();
 });
 
 // ─── single pool ownership ───────────────────────────────────────────────────
 
 describe("pool ownership", () => {
   it("exposes the same Pool instance as connection.getPool()", async () => {
-    const connectionModule = await import("../../db/connection.js");
-    const getPool = connectionModule.getPool as () => Pool;
-
-    expect(poolModuleDefault()).toBe(getPool());
+    expect(getLegacyPool()).toBe(getPool());
   });
 
   it("does not throw at import time when no env vars are set", async () => {
@@ -80,7 +53,9 @@ describe("pool ownership", () => {
     delete process.env.POSTGRESQL_URL;
 
     try {
-      await expect(import("../../db/pool.js")).resolves.toBeDefined();
+      await jest.isolateModulesAsync(async () => {
+        await expect(import("../../db/pool.js")).resolves.toBeDefined();
+      });
     } finally {
       if (previousDb !== undefined) process.env.DATABASE_URL = previousDb;
       if (previousPg !== undefined) process.env.POSTGRESQL_URL = previousPg;
@@ -92,6 +67,7 @@ describe("pool ownership", () => {
 
 describe("closePool()", () => {
   it("resolves and drains the shared pool exactly once on the normal path", async () => {
+    getLegacyPool();
     const end = poolEnd().mockResolvedValue(undefined);
 
     await expect(closePool()).resolves.toBeUndefined();
@@ -100,6 +76,7 @@ describe("closePool()", () => {
   });
 
   it("propagates a pool.end() failure instead of swallowing it", async () => {
+    getLegacyPool();
     const failure = new Error("terminating connection due to administrator command");
     const end = poolEnd().mockRejectedValueOnce(failure);
 
@@ -244,7 +221,3 @@ describe("query()", () => {
     expect(q).toHaveBeenCalledWith("SELECT 1", undefined);
   });
 });
-
-function poolModuleDefault(): Pool {
-  return pool;
-}

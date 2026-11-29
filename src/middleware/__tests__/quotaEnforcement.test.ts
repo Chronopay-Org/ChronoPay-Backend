@@ -43,7 +43,7 @@ jest.unstable_mockModule("../../services/partnerQuotaService.js", () => ({
 }));
 
 jest.unstable_mockModule("../../db/connection.js", () => ({
-  getPool: mockGetPool,
+  query: jest.fn(),
 }));
 
 jest.unstable_mockModule("../../utils/logger.js", () => ({

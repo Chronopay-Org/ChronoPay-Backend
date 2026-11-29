@@ -15,6 +15,7 @@
  */
 
 import { jest } from "@jest/globals";
+import { runWithQueryBudget } from "../../db/queryBudgetContext.js";
 import {
   GdprErasureOrchestrator,
   LegalHoldViolationError,
@@ -155,6 +156,26 @@ describe("GdprErasureOrchestrator — transaction management", () => {
     await orchestrator.erase(dryRequest());
     const commits = spy.queries.filter((q) => q.sql === "COMMIT");
     expect(commits).toHaveLength(0);
+  });
+
+  it("applies a dry-run query budget and releases the client before writing its receipt", async () => {
+    const { orchestrator, spy, eventLog } = makeOrchestrator({ graph: [] });
+    const writeReceipt = jest.spyOn(eventLog, "writeReceipt").mockImplementation(async () => {
+      expect(spy.client.release).toHaveBeenCalledTimes(1);
+    });
+
+    await runWithQueryBudget(
+      { budgetMs: 125, totalSqlTimeMs: 0, route: "/test", breached: false },
+      () => orchestrator.erase(dryRequest()),
+    );
+
+    expect(spy.queries).toEqual([
+      { sql: "BEGIN", params: [] },
+      { sql: "SELECT set_config('statement_timeout', $1, true)", params: ["125"] },
+      { sql: "COMMIT", params: [] },
+    ]);
+    expect(writeReceipt).toHaveBeenCalledTimes(1);
+    expect(spy.client.release).toHaveBeenCalledTimes(1);
   });
 
   it("rolls back when a table tombstone throws", async () => {

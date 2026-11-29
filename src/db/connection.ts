@@ -1,7 +1,8 @@
-import { Pool, PoolClient, PoolConfig } from "pg";
+import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from "pg";
 import { logger } from "../utils/logger.js";
 import { slowQueryCounter, slowQueryDuration, queryBudgetBreaches } from "../metrics.js";
 import { getQueryBudgetContext } from "./queryBudgetContext.js";
+import { QueryBudgetExceededError } from "../errors/AppError.js";
 
 /**
  * Module-level singleton pool. Lazily initialized on first call to getPool().
@@ -9,6 +10,7 @@ import { getQueryBudgetContext } from "./queryBudgetContext.js";
  * and test isolation).
  */
 let pool: Pool | null = null;
+let closingPool: Promise<void> | null = null;
 
 /**
  * Replaceable pool factory. Defaults to creating a real pg.Pool.
@@ -130,28 +132,22 @@ function resolveConnectionUrl(): string {
     return legacyUrl;
   }
 
-      throw new Error(
-    "Database connection URL is not set. " +
-      "Set DATABASE_URL to a PostgreSQL connection string, e.g. " +
+  throw new Error(
+    "DATABASE_URL environment variable is not set. " +
+      "Set it to a PostgreSQL connection string, e.g. " +
       "postgresql://user:password@localhost:5432/chronopay",
   );
 }
 
-/**
- * Resolve the configurable pool size from DB_POOL_MAX.
- * Defaults to 10 (pg default) when unset or invalid.
- */
-function resolvePoolMax(): number | undefined {
-  const raw = process.env.DB_POOL_MAX;
-  if (!raw) {
-    return undefined;
-  }
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    logger.warn({ value: raw }, "invalid DB_POOL_MAX, ignoring");
-    return undefined;
-  }
-  return Math.floor(parsed);
+function resolvePoolOption(name: string, defaultValue: number, minimum: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return defaultValue;
+
+  const value = Number(raw);
+  if (Number.isSafeInteger(value) && value >= minimum) return value;
+
+  logger.warn({ value: raw }, `invalid ${name}, ignoring`);
+  return defaultValue;
 }
 
 /**
@@ -164,9 +160,11 @@ function resolvePoolMax(): number | undefined {
 export function getPool(): Pool {
   if (!pool) {
     const url = resolveConnectionUrl();
-    const max = resolvePoolMax();
-
-    pool = _poolFactory(url, max !== undefined ? { max } : undefined);
+    pool = _poolFactory(url, {
+      max: resolvePoolOption("DB_POOL_MAX", 20, 1),
+      idleTimeoutMillis: resolvePoolOption("DB_POOL_IDLE_TIMEOUT_MS", 30_000, 0),
+      connectionTimeoutMillis: resolvePoolOption("DB_POOL_CONNECTION_TIMEOUT_MS", 5_000, 0),
+    });
 
     // Surface idle-client background errors to stderr instead of crashing
     // the process or swallowing them silently.
@@ -184,9 +182,148 @@ export function getPool(): Pool {
  * Call this during graceful shutdown or between tests to avoid handle leaks.
  */
 export async function closePool(): Promise<void> {
-  if (pool) {
-    await pool.end();
-    pool = null;
+  if (closingPool) return closingPool;
+  const activePool = pool;
+  if (!activePool) return;
+
+  closingPool = Promise.resolve().then(async () => {
+    try {
+      await activePool.end();
+      pool = null;
+    } finally {
+      closingPool = null;
+    }
+  });
+  return closingPool;
+}
+
+/**
+ * Validates the initial connection to the database. Throws on failure.
+ */
+export const initDB = async (): Promise<void> => {
+  try {
+    const res = await getPool().query("SELECT 1 AS connected");
+    if (res.rowCount === 1 && process.env.NODE_ENV !== "test") {
+      console.log("Successfully initialized PostgreSQL connection pool.");
+    }
+  } catch (error) {
+    throw new Error(`Database connection failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+  }
+};
+
+/**
+ * Query wrapper with per-request statement_timeout budget enforcement.
+ *
+ * When an active QueryBudgetContext exists (set by the query-budget
+ * middleware), this wrapper:
+ *
+ * 1. Runs `SET LOCAL statement_timeout = '<budget>ms'` and the actual query
+ *    on the same client inside a transaction so PostgreSQL cancels any
+ *    statement that exceeds the budget.
+ * 2. Accumulates wall-clock SQL time into the budget context.
+ * 3. Detects PostgreSQL error code `57014` (query_canceled) and marks the
+ *    budget as breached.
+ *
+ * When no budget context is active (e.g. background jobs, health checks),
+ * this behaves identically to the original `pool.query`.
+ */
+export async function query<Row extends QueryResultRow = QueryResultRow>(
+  text: string,
+  params?: unknown[],
+): Promise<QueryResult<Row>> {
+  const ctx = getQueryBudgetContext();
+  const start = Date.now();
+  let client: PoolClient | undefined;
+  let transactionStarted = false;
+  let transactionCommitted = false;
+
+  try {
+    let res: QueryResult<Row>;
+
+    if (ctx && !ctx.breached) {
+      if (!Number.isSafeInteger(ctx.budgetMs) || ctx.budgetMs <= 0) {
+        throw new RangeError("Query budget must be a positive integer");
+      }
+
+      client = await getPool().connect();
+      await client.query("BEGIN");
+      transactionStarted = true;
+      await client.query(`SET LOCAL statement_timeout = '${ctx.budgetMs}ms'`);
+      res = await client.query<Row>(text, params);
+      await client.query("COMMIT");
+      transactionCommitted = true;
+    } else {
+      res = await getPool().query<Row>(text, params);
+    }
+
+    const duration = Date.now() - start;
+
+    if (process.env.NODE_ENV !== "test" && process.env.NODE_ENV !== "production") {
+      console.log(`Executed query in ${duration}ms`, { text, rows: res.rowCount });
+    }
+
+    // Accumulate SQL time into the budget context
+    if (ctx) {
+      ctx.totalSqlTimeMs += duration;
+    }
+
+    return res;
+  } catch (error) {
+    const duration = Date.now() - start;
+
+    // Accumulate failed-query time too — the server spent time on it
+    if (ctx) {
+      ctx.totalSqlTimeMs += duration;
+    }
+
+    // Detect budget breach — re-throw as typed error
+    if (ctx && !ctx.breached && isStatementTimeoutError(error)) {
+      ctx.breached = true;
+      _recordBudgetBreach(text.substring(0, 200), ctx.budgetMs, ctx.route);
+      throw new QueryBudgetExceededError(
+        `Query budget exceeded: statement took longer than ${ctx.budgetMs}ms`,
+        { budgetMs: ctx.budgetMs, route: ctx.route, query: text.substring(0, 200) },
+      );
+    }
+
+    if (process.env.NODE_ENV !== "test") {
+      console.error("Database query failed", {
+        text,
+        message: error instanceof Error ? error.message : "Unknown error",
+      });
+    }
+    throw error;
+  } finally {
+    if (client) {
+      if (transactionStarted && !transactionCommitted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("Database query rollback failed", {
+            message: rollbackError instanceof Error ? rollbackError.message : "Unknown error",
+          });
+        }
+      }
+      client.release();
+    }
+  }
+}
+
+/** Applies the active request timeout to an already-open transaction. */
+export async function applyTransactionQueryBudget(client: PoolClient): Promise<void> {
+  const ctx = getQueryBudgetContext();
+  const ms = ctx?.budgetMs;
+  if (ctx && !ctx.breached && typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0) {
+    await client.query("SELECT set_config('statement_timeout', $1, true)", [String(ms)]);
+  }
+}
+
+/** Records a transaction timeout once for the active request. */
+export function recordTransactionBudgetBreach(error: unknown): void {
+  const ctx = getQueryBudgetContext();
+  if (ctx && !ctx.breached && isStatementTimeoutError(error)) {
+    ctx.breached = true;
+    _recordBudgetBreach("(transaction)", ctx.budgetMs, ctx.route);
   }
 }
 
@@ -207,35 +344,16 @@ export async function closePool(): Promise<void> {
 export async function withTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
 ): Promise<T> {
-  const ctx = getQueryBudgetContext();
   const client = await getPool().connect();
   try {
     await client.query("BEGIN");
-
-    // Set statement_timeout for the transaction if a valid budget is active.
-    // Invalid budgets are skipped so they never reach the database.
-    const ms = ctx?.budgetMs;
-    if (
-      ctx &&
-      !ctx.breached &&
-      typeof ms === "number" &&
-      Number.isSafeInteger(ms) &&
-      ms > 0
-    ) {
-      await client.query("SELECT set_config('statement_timeout', $1, true)", [
-        String(Math.trunc(ms)),
-      ]);
-    }
+    await applyTransactionQueryBudget(client);
 
     const result = await fn(client);
     await client.query("COMMIT");
     return result;
   } catch (originalErr) {
-    // Detect budget breach
-    if (ctx && !ctx.breached && isStatementTimeoutError(originalErr)) {
-      ctx.breached = true;
-      _recordBudgetBreach("(transaction)", ctx.budgetMs, ctx.route);
-    }
+    recordTransactionBudgetBreach(originalErr);
     try {
       await client.query("ROLLBACK");
     } catch (rollbackErr) {

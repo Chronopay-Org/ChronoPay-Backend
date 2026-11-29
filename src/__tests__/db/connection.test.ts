@@ -45,6 +45,8 @@ beforeEach(async () => {
   delete process.env.DATABASE_URL;
   delete process.env.POSTGRESQL_URL;
   delete process.env.DB_POOL_MAX;
+  delete process.env.DB_POOL_IDLE_TIMEOUT_MS;
+  delete process.env.DB_POOL_CONNECTION_TIMEOUT_MS;
 
   // Build fresh mock pool methods
   mockConnectFn = jest.fn<any>().mockResolvedValue(mockClient);
@@ -70,6 +72,8 @@ afterEach(async () => {
   delete process.env.DATABASE_URL;
   delete process.env.POSTGRESQL_URL;
   delete process.env.DB_POOL_MAX;
+  delete process.env.DB_POOL_IDLE_TIMEOUT_MS;
+  delete process.env.DB_POOL_CONNECTION_TIMEOUT_MS;
   // Restore real pool factory after each test
   _resetPoolFactory();
 });
@@ -78,11 +82,11 @@ afterEach(async () => {
 
 describe("getPool()", () => {
   it("throws a descriptive error when DATABASE_URL is not set", () => {
-    expect(() => getPool()).toThrow(/Database connection URL is not set/);
+    expect(() => getPool()).toThrow(/DATABASE_URL environment variable is not set/);
   });
 
   it("throws a descriptive error when neither DATABASE_URL nor POSTGRESQL_URL is set", () => {
-    expect(() => getPool()).toThrow(/Database connection URL is not set/);
+    expect(() => getPool()).toThrow(/DATABASE_URL environment variable is not set/);
   });
 
   it("creates a Pool using the factory with the DATABASE_URL", () => {
@@ -90,7 +94,7 @@ describe("getPool()", () => {
     const factoryFn = jest.fn<any>().mockReturnValue(mockPoolInstance);
     _setPoolFactory(factoryFn);
     getPool();
-    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, undefined);
+    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, { max: 20, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 5_000 });
   });
 
   it("falls back to POSTGRESQL_URL as a deprecated alias and logs a warning", () => {
@@ -101,11 +105,29 @@ describe("getPool()", () => {
     const factoryFn = jest.fn<any>().mockReturnValue(mockPoolInstance);
     _setPoolFactory(factoryFn);
     getPool();
-    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, undefined);
+    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, { max: 20, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 5_000 });
     expect(warnSpy).toHaveBeenCalledWith(
       "POSTGRESQL_URL is deprecated; use DATABASE_URL instead.",
     );
     warnSpy.mockRestore();
+  });
+
+  it("uses DATABASE_URL over the deprecated alias and configures pool limits", () => {
+    process.env.DATABASE_URL = FAKE_URL;
+    process.env.POSTGRESQL_URL = "postgresql://legacy@localhost/test";
+    process.env.DB_POOL_MAX = "8";
+    process.env.DB_POOL_IDLE_TIMEOUT_MS = "0";
+    process.env.DB_POOL_CONNECTION_TIMEOUT_MS = "1200";
+    const factoryFn = jest.fn<any>().mockReturnValue(mockPoolInstance);
+    _setPoolFactory(factoryFn);
+
+    getPool();
+
+    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, {
+      max: 8,
+      idleTimeoutMillis: 0,
+      connectionTimeoutMillis: 1200,
+    });
   });
 
   it("registers an error handler on the pool", () => {
@@ -151,6 +173,15 @@ describe("closePool()", () => {
     getPool();
     await closePool();
     await closePool(); // second call — should not call end again
+    expect(mockEndFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("shares one drain across concurrent close calls", async () => {
+    process.env.DATABASE_URL = FAKE_URL;
+    getPool();
+
+    await Promise.all([closePool(), closePool()]);
+
     expect(mockEndFn).toHaveBeenCalledTimes(1);
   });
 

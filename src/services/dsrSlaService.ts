@@ -15,7 +15,7 @@
  */
 
 import type { QueryResult } from "pg";
-import { query as defaultQuery } from "../db/pool.js";
+import { query as defaultQuery } from "../db/connection.js";
 import { AuditLogger, defaultAuditLogger } from "./auditLogger.js";
 
 // ─── SLA constants ───────────────────────────────────────────────────────────
@@ -119,7 +119,7 @@ export interface ListDsrOptions {
 // ─── Repository interface (injected for testability) ─────────────────────────
 
 /**
- * Minimal DB client shape. Matches the signature of `query` from `../db/pool.js`
+ * Minimal DB client shape. Matches the signature of `query` from `../db/connection.js`
  * so the real implementation is a direct pass-through, while tests inject a mock.
  */
 export type QueryFn = (text: string, params?: unknown[]) => Promise<QueryResult>;

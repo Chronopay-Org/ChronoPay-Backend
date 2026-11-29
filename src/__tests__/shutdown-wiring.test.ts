@@ -46,7 +46,6 @@ jest.unstable_mockModule("../db/connection.js", () => ({
   getPool: () => ({}),
   closePool: close("db"),
 }));
-jest.unstable_mockModule("../db/pool.js", () => ({ closePool: close("legacy-db") }));
 jest.unstable_mockModule("../cache/redisClient.js", () => ({ closeRedisClient: close("redis") }));
 jest.unstable_mockModule("../scheduler/reminderScheduler.js", () => ({
   stopScheduler: stop("reminders"),
@@ -112,7 +111,7 @@ jest.unstable_mockModule("../services/settlementReconciler.js", () => ({
   },
 }));
 
-it("wires every enabled worker and both pools plus Redis into the real entry point", async () => {
+it("wires every enabled worker and the database pool plus Redis into the real entry point", async () => {
   const { gracefulShutdown } = await import("../index.js");
   await workersReady;
   const pending = gracefulShutdown();
@@ -128,5 +127,5 @@ it("wires every enabled worker and both pools plus Redis into the real entry poi
     "settlements",
     "subscriptions",
   ]);
-  expect(closed.sort()).toEqual(["db", "legacy-db", "redis"]);
+  expect(closed.sort()).toEqual(["db", "redis"]);
 });

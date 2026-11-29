@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 
 const mockQuery = jest.fn() as any;
 
-jest.unstable_mockModule("../../db/pool.js", () => ({
+jest.unstable_mockModule("../../db/connection.js", () => ({
   query: mockQuery,
   default: { query: mockQuery },
 }));

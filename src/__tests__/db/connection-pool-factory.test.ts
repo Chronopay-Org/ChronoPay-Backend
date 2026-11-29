@@ -235,7 +235,7 @@ describe("getPool() DATABASE_URL guard", () => {
     _setPoolFactory(factoryFn);
 
     expect(getPool()).toBe(mockPoolInstance);
-    expect(factoryFn).toHaveBeenCalledWith("   ");
+    expect(factoryFn).toHaveBeenCalledWith("   ", expect.objectContaining({ max: 20 }));
   });
 });
 
@@ -292,7 +292,7 @@ describe("getPool() factory failure handling", () => {
     getPool();
 
     expect(factoryFn).toHaveBeenCalledTimes(1);
-    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL);
+    expect(factoryFn).toHaveBeenCalledWith(FAKE_URL, expect.objectContaining({ max: 20 }));
   });
 
   it("caches a factory result that cannot accept listeners, disabling retries", () => {

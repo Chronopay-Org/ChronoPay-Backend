@@ -8,7 +8,7 @@ import {
 } from "../modules/cancellation/cancellation-reversal-service.js";
 import { PgCancellationReversalRepository } from "../modules/cancellation/pg-cancellation-reversal-repository.js";
 import { PgCheckoutSessionRepository } from "../modules/checkout/pg-checkout-session-repository.js";
-import { query } from "../db/pool.js";
+import { query } from "../db/connection.js";
 import { RefundService } from "../services/refund.js";
 import type { Currency } from "../types/checkout.js";
 

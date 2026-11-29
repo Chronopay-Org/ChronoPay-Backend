@@ -16,7 +16,7 @@ export interface PoolClient {
 }
 
 export class Pool extends EventEmitter {
-  constructor() {
+  constructor(readonly options?: import("pg").PoolConfig) {
     super();
   }
   async connect() {
@@ -26,7 +26,7 @@ export class Pool extends EventEmitter {
     };
   }
   async query() {
-    return { rows: [] };
+    return { rows: [], rowCount: 0 };
   }
   async end() {}
 }

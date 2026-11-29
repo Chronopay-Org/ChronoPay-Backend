@@ -1,4 +1,4 @@
-import { query } from "../db/pool.js";
+import { query } from "../db/connection.js";
 import { KycWebhookPayload, KycSupplierNotFoundError } from "./kycProvider.js";
 import { reputationBootstrapService } from "./reputationBootstrapService.js";
 

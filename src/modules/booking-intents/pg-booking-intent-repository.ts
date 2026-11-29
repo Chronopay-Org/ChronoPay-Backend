@@ -1,4 +1,4 @@
-import { query } from "../../db/pool.js";
+import { query } from "../../db/connection.js";
 import { ConflictError, NotFoundError } from "../../errors/AppError.js";
 import {
   BookingIntentRecord,

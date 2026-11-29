@@ -8,7 +8,7 @@ const SECRET = "test-kyc-webhook-secret";
 
 // 1. Mock the pg pool module
 const mockQuery = jest.fn() as any;
-jest.unstable_mockModule("../../db/pool.js", () => {
+jest.unstable_mockModule("../../db/connection.js", () => {
   return {
     query: mockQuery,
     default: { query: mockQuery },

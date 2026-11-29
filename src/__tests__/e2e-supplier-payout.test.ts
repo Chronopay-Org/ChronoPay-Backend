@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "@jest/globals";
 import request from "supertest";
-import { Pool } from "pg";
+import type { Pool } from "pg";
+import { createTestPool } from "../../test/postgresFixture.js";
 import { MigrationRunner } from "../db/migrationRunner.js";
 import { migrations } from "../db/migrations/index.js";
 import * as migrationRepository from "../db/migrationRepository.js";
@@ -31,8 +32,8 @@ describe("E2E: Supplier Onboarding to First Payout", () => {
     process.env.FF_CHECKOUT = 'true';
     process.env.FF_AUDIT_LOGS = 'true'; // for asserting audit
 
-    pool = new Pool({
-      connectionString: process.env.POSTGRESQL_URL || "postgres://test:test@localhost:5432/testdb",
+    pool = createTestPool({
+      connectionString: process.env.DATABASE_URL || process.env.POSTGRESQL_URL || "postgres://test:test@localhost:5432/testdb",
     });
 
     runner = new MigrationRunner(pool, migrationRepository, migrations);

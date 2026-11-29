@@ -36,9 +36,7 @@ jest.unstable_mockModule("../../metrics.js", () => ({
   register: { contentType: "text/plain", metrics: jest.fn() },
 }));
 
-// We need the connection module to export the budget breach recording functions
-// The pool module imports from connection.js, so we need to import it properly.
-// We'll use dynamic imports to load after mocks are in place.
+// Load the connection and middleware modules after their mocks are in place.
 
 // ── Imports ───────────────────────────────────────────────────────────────────
 
@@ -198,7 +196,7 @@ describe("queryBudgetMiddleware", () => {
         context = getQueryBudgetContext();
         // Simulate two queries via the pool (the mock tracks them)
         // In real usage this would be pool.query(...)
-        const { query } = await import("../../db/pool.js");
+        const { query } = await import("../../db/connection.js");
         await query("SELECT 1");
         await query("SELECT 2");
         res.json({ ok: true, totalMs: context.totalSqlTimeMs });
@@ -216,7 +214,7 @@ describe("queryBudgetMiddleware", () => {
 
       const app = createTestApp(60000);
       app.get("/timed", async (_req, res) => {
-        const { query } = await import("../../db/pool.js");
+        const { query } = await import("../../db/connection.js");
         await query("SELECT 1");
         res.json({ ok: true });
       });
@@ -292,7 +290,7 @@ describe("queryBudgetMiddleware", () => {
       app.get("/slow", async (_req, _res, next) => {
         context = getQueryBudgetContext();
         try {
-          const { query } = await import("../../db/pool.js");
+          const { query } = await import("../../db/connection.js");
           await query("SELECT pg_sleep(1)");
         } catch (err: any) {
           next(err);
@@ -311,7 +309,7 @@ describe("queryBudgetMiddleware", () => {
 
       app.get("/typed-error", async (_req, _res, next) => {
         try {
-          const { query } = await import("../../db/pool.js");
+          const { query } = await import("../../db/connection.js");
           await query("SELECT pg_sleep(10)");
         } catch (err: any) {
           next(err);
@@ -357,7 +355,7 @@ describe("queryBudgetMiddleware", () => {
       const app = createTestApp(50);
       app.get("/breach-metric", async (_req, _res, next) => {
         try {
-          const { query } = await import("../../db/pool.js");
+          const { query } = await import("../../db/connection.js");
           await query("SELECT pg_sleep(10)");
         } catch (err: any) {
           next(err);
@@ -374,7 +372,7 @@ describe("queryBudgetMiddleware", () => {
       mockQuery.mockResolvedValue({ rows: [{ connected: 1 }], rowCount: 1 });
 
       // Direct query outside any request context
-      const { query } = await import("../../db/pool.js");
+      const { query } = await import("../../db/connection.js");
       const result = await query("SELECT 1 AS connected");
 
       expect(result.rows[0].connected).toBe(1);
@@ -423,7 +421,7 @@ describe("queryBudgetMiddleware", () => {
 
       const app = createTestApp(5000);
       app.get("/with-budget", async (_req, res) => {
-        const { query } = await import("../../db/pool.js");
+        const { query } = await import("../../db/connection.js");
         await query("SELECT 1");
         await query("SELECT 2");
         res.json({ ok: true });
@@ -437,7 +435,7 @@ describe("queryBudgetMiddleware", () => {
     });
 
     it("does NOT send SET LOCAL when budget context is not active", async () => {
-      const { query } = await import("../../db/pool.js");
+      const { query } = await import("../../db/connection.js");
       await query("SELECT 1");
 
       const setLocalCalls = mockQuery.mock.calls.filter(
@@ -458,7 +456,7 @@ describe("queryBudgetMiddleware", () => {
 
       const app = createTestApp(5000);
       app.get("/old-pg", async (_req, res) => {
-        const { query } = await import("../../db/pool.js");
+        const { query } = await import("../../db/connection.js");
         await query("SELECT 1");
         res.json({ ok: true });
       });
