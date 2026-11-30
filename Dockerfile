@@ -12,6 +12,7 @@ RUN npm ci
 # Copy source code and config
 COPY tsconfig.json ./
 COPY src ./src
+COPY docs/log-schema.json ./docs/log-schema.json
 
 # Build the application
 RUN npm run build
@@ -32,6 +33,8 @@ ENV PORT=3001
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package*.json ./
+# Log validators load this runtime schema from /app/docs at module startup.
+COPY --from=builder /app/docs/log-schema.json ./docs/log-schema.json
 
 # Expose the application port
 EXPOSE 3001
