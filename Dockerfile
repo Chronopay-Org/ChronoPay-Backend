@@ -30,6 +30,16 @@ ENV PORT=3001
 
 # Copy only necessary files from builder
 COPY --from=builder /app/dist ./dist
+# `npm run build` is plain `tsc`, which emits only .js and never copies .json
+# assets, so dist/config/ would otherwise be missing at runtime. The compiled
+# code loads these five files relative to itself via
+# `new URL("../config/<file>", import.meta.url)` + fs.readFileSync:
+# roles.json (middleware/rbac, services/accessReviewService),
+# permissions.json and permission-grants.json (services/permissionCatalog),
+# partner-tiers.json (middleware/apiKeyAuth), and
+# graphql-allowlist.json (services/graphqlAllowlist.service).
+# Copy them explicitly or the container throws ENOENT on startup / first use.
+COPY --from=builder /app/src/config/*.json ./dist/config/
 COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/package*.json ./
 
