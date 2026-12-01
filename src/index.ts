@@ -164,6 +164,26 @@ if (process.env.FRAUD_DRIFT_ENABLED === "true") {
   logger.info("outbox-relay worker started");
 })();
 
+// ─── DSR SLA Worker (#1424) ──────────────────────────────────────────────────
+// Polls the dsr_sla table and fires tiered GDPR deadline alerts at 7, 3, and
+// 1 day(s) remaining.  Enabled by default; set DSR_SLA_WORKER_DISABLED=true
+// to skip (e.g. in environments that run the alert pump separately).
+// Interval is configurable via DSR_SLA_INTERVAL_MS (default 60 000 ms / 1 min).
+(async () => {
+  if (process.env.DSR_SLA_WORKER_DISABLED === "true") {
+    logger.info("dsr-sla worker disabled via DSR_SLA_WORKER_DISABLED");
+    return;
+  }
+
+  const { DsrSlaWorker } = await import("./scheduler/dsrSlaWorker.js");
+  if (lifecycle.isShuttingDown) return;
+
+  const intervalMs = Number(process.env.DSR_SLA_INTERVAL_MS) || undefined;
+  const worker = new DsrSlaWorker({ intervalMs });
+  worker.start();
+  lifecycle.registerStop("dsr-sla", () => worker.stop());
+})();
+
 // ─── Settlement Finality Reconciler (#804) ─────────────────────────────────
 // Polls Horizon to verify on-chain finality for provider settlements before
 // any payout is marked ready, and flags forks/reorgs. Enabled when Horizon

@@ -445,3 +445,85 @@ describe("DsrSlaWorker", () => {
     }
   });
 });
+
+// ─── Bootstrap integration ────────────────────────────────────────────────────
+// Verifies the lifecycle wiring expected by src/index.ts: start() sets
+// isRunning, stop() clears it, matching what registerStop("dsr-sla", …) does.
+
+describe("bootstrap: start/stop toggles isRunning", () => {
+  it("worker is not running before start", () => {
+    const w = new DsrSlaWorker({
+      service: makeMockService(),
+      alertFn: async () => {},
+      logger: SILENT_LOGGER,
+      intervalMs: 60_000,
+    });
+    expect(w.isRunning).toBe(false);
+  });
+
+  it("worker is running after start", () => {
+    const w = new DsrSlaWorker({
+      service: makeMockService(),
+      alertFn: async () => {},
+      logger: SILENT_LOGGER,
+      intervalMs: 60_000,
+    });
+    w.start();
+    expect(w.isRunning).toBe(true);
+    w.stop();
+  });
+
+  it("worker is not running after stop", () => {
+    const w = new DsrSlaWorker({
+      service: makeMockService(),
+      alertFn: async () => {},
+      logger: SILENT_LOGGER,
+      intervalMs: 60_000,
+    });
+    w.start();
+    w.stop();
+    expect(w.isRunning).toBe(false);
+  });
+
+  it("stop clears the pending timeout — no tick fires after stop", async () => {
+    const svc = makeMockService();
+    const w = new DsrSlaWorker({
+      service: svc,
+      alertFn: async () => {},
+      logger: SILENT_LOGGER,
+      intervalMs: 5_000, // long interval so the tick never fires naturally
+    });
+    w.start();
+    w.stop();
+    // Wait a beat longer than a typical micro-task flush
+    await new Promise<void>((res) => setTimeout(res, 30));
+    expect(svc._findPendingAlertsCalls).toHaveLength(0);
+  });
+
+  it("a cycle error is logged and polling continues", async () => {
+    // Service throws on the first findPendingAlerts call; the worker should
+    // reschedule rather than halt (the catch in tick() handles this).
+    let calls = 0;
+    const throwingSvc = {
+      findPendingAlerts: async () => {
+        calls++;
+        throw new Error("simulated DB error");
+      },
+      markAlertSent: async () => {},
+      _findPendingAlertsCalls: [] as unknown[],
+      _markAlertSentCalls: [] as unknown[],
+    } as any;
+
+    const w = new DsrSlaWorker({
+      service: throwingSvc,
+      alertFn: async () => {},
+      logger: SILENT_LOGGER,
+      intervalMs: 15,
+    });
+    w.start();
+    await new Promise<void>((res) => setTimeout(res, 80));
+    w.stop();
+    // Multiple cycles fired despite errors — the worker never stopped itself
+    expect(calls).toBeGreaterThan(1);
+  });
+});
