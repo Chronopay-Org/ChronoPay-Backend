@@ -1,4 +1,3 @@
-// @ts-nocheck
 import type {
   BookingIntentRecord,
   BookingIntentRepository,
@@ -149,6 +148,19 @@ export interface RescheduleLegOverride {
   skipReschedule?: boolean;
 }
 
+/**
+ * Discriminated search-mode variants for {@link RescheduleOptions}.
+ *
+ * - `anchor`  – search around a specific target start time.
+ * - `window`  – search all slots within an explicit time window.
+ * - `default` – search around the booking's existing anchor using a fixed
+ *               ±4-hour radius (the engine's built-in fallback).
+ */
+export type RescheduleSearchMode =
+  | { mode: "anchor"; targetAnchorStartTimeMs: number; searchWindow?: { startMs: number; endMs: number } }
+  | { mode: "window"; searchWindow: { startMs: number; endMs: number } }
+  | { mode: "default" };
+
 export interface RescheduleOptions {
   bookingId: string;
   buyerId: string;
@@ -194,13 +206,32 @@ export interface ConfirmRescheduleRequest {
   multiLegBooking: MultiLegBooking;
 }
 
-export interface ConfirmRescheduleResult {
-  bookingId: string;
-  sagaExecutionId: string;
-  status: "reexecuted" | "confirmed";
-  updatedLegs: CandidateLegSchedule[];
-  confirmedAtMs: number;
-}
+/**
+ * Discriminated result from {@link SchedulingService.confirmMultiLegReschedule}.
+ *
+ * - `reexecuted` – the saga was re-triggered; `sagaExecutionId` identifies
+ *   the new execution.
+ * - `confirmed`  – the slot swap was persisted but no saga re-execution was
+ *   required (e.g. idempotent replay).
+ *
+ * Both variants carry the full set of updated legs so callers can render
+ * confirmation details without branching on the status string.
+ */
+export type ConfirmRescheduleResult =
+  | {
+      status: "reexecuted";
+      bookingId: string;
+      sagaExecutionId: string;
+      updatedLegs: CandidateLegSchedule[];
+      confirmedAtMs: number;
+    }
+  | {
+      status: "confirmed";
+      bookingId: string;
+      sagaExecutionId: string;
+      updatedLegs: CandidateLegSchedule[];
+      confirmedAtMs: number;
+    };
 
 import { escrowMigrationState } from "./escrowMigrationState.js";
 

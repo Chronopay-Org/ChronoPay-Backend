@@ -599,6 +599,45 @@ describe("Escrow Refund — supplier cancel before slot start (issue #439)", () 
     expect(report.firstBrokenIndex).toBe(1);
   });
 
+  it("verifyRefundLedgerChain detects a tampered middle entry in a 3-entry chain", async () => {
+    const i1 = makeIntentWithPricing({ id: "mid1", slotIds: ["slot-escrow"] });
+    const i2 = makeIntentWithPricing({ id: "mid2", slotIds: ["slot-escrow-2"], bundleId: "bundle-escrow-2" });
+    const i3 = makeIntentWithPricing({ id: "mid3", slotIds: ["slot-escrow-3"], bundleId: "bundle-escrow-3" });
+    slotRepo = new InMemorySlotRepository([
+      makeSlot({ id: "slot-escrow", bookable: true }),
+      makeSlot({ id: "slot-escrow-2", bookable: true }),
+      makeSlot({ id: "slot-escrow-3", bookable: true }),
+    ]);
+    scheduler = new SchedulingService(slotRepo, intentRepo);
+    scheduler._clearRefundLedger();
+
+    await intentRepo.create(i1);
+    await intentRepo.create(i2);
+    await intentRepo.create(i3);
+    scheduler.reserveBundle("bundle-escrow", ["slot-escrow"]);
+    scheduler.reserveBundle("bundle-escrow-2", ["slot-escrow-2"]);
+    scheduler.reserveBundle("bundle-escrow-3", ["slot-escrow-3"]);
+
+    scheduler.handleSupplierCancelBeforeSlotStart("mid1", { nowMs: () => NOW });
+    scheduler.handleSupplierCancelBeforeSlotStart("mid2", { nowMs: () => NOW + 1000 });
+    scheduler.handleSupplierCancelBeforeSlotStart("mid3", { nowMs: () => NOW + 2000 });
+
+    // Chain must be intact before tampering.
+    expect(scheduler.verifyRefundLedgerChain().valid).toBe(true);
+
+    // Alter the middle entry's own hash — simulates data mutation without
+    // touching prevLedgerHash, so the downstream entry's prevLedgerHash still
+    // points to the stale (now incorrect) value.
+    const middle = scheduler.findRefundsByIntentId("mid2")[0];
+    middle.grossAmountCents = middle.grossAmountCents + 1; // mutate a field without recalculating the hash
+
+    const report = scheduler.verifyRefundLedgerChain();
+    expect(report.valid).toBe(false);
+    // The middle entry is at index 1; that is where the hash mismatch surfaces.
+    expect(report.firstBrokenIndex).toBe(1);
+    expect(report.entriesChecked).toBe(2);
+  });
+
   it("emits refund.requested event with ledger details", async () => {
     const intent = makeIntentWithPricing();
     await intentRepo.create(intent);
