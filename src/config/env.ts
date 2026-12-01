@@ -89,6 +89,7 @@ export interface EnvConfig {
    * IDEMPOTENCY_REDIS_ENCRYPTION_ENABLED is truthy.
    */
   idempotencyRedisEncryption: IdempotencyRedisEncryptionConfig;
+  /**
    * When true, honour `x-region` and `x-data-region` headers if the request
    * also supplies a valid `x-edge-secret` matching `RESIDENCY_EDGE_SECRET`.
    * Default: false (both headers are ignored).
