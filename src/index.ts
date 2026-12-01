@@ -8,6 +8,9 @@ import { closePool } from "./db/connection.js";
 import { closePool as closeLegacyPool } from "./db/pool.js";
 import { closeRedisClient } from "./cache/redisClient.js";
 import { stopScheduler } from "./scheduler/reminderScheduler.js";
+import { runRefundableHoldSweeper } from "./scheduler/refundableHoldSweeper.js";
+import { sharedHoldRepository } from "./scheduler/refundableHoldContainer.js";
+import { sharedSchedulingService } from "./services/schedulingContainer.js";
 
 const config = loadEnvConfig();
 const lifecycle = new ApplicationLifecycle(
@@ -19,6 +22,74 @@ const lifecycle = new ApplicationLifecycle(
   Number(process.env.SHUTDOWN_TIMEOUT_MS ?? 30_000),
 );
 lifecycle.registerStop("reminders", stopScheduler);
+
+// ─── Recurrence Occurrence Materializer ──────────────────────────────────────
+// Rolls active recurrence series forward to the configured horizon.
+(async () => {
+  if (process.env.OCCURRENCE_MATERIALIZER_DISABLED === "true") {
+    logger.info("occurrence-materializer disabled via OCCURRENCE_MATERIALIZER_DISABLED");
+    return;
+  }
+
+  const { createOccurrenceMaterializerScheduler } = await import(
+    "./scheduler/occurrenceMaterializerScheduler.js"
+  );
+  if (lifecycle.isShuttingDown) return;
+
+  const scheduler = createOccurrenceMaterializerScheduler({
+    intervalMs: Number(process.env.OCCURRENCE_MATERIALIZER_INTERVAL_MS) || undefined,
+    isShuttingDown: () => lifecycle.isShuttingDown,
+  });
+  lifecycle.registerStop("occurrence-materializer", () => scheduler.stop());
+  scheduler.start();
+})();
+
+// Evaluates supplier tier alerts hourly when the alert service is enabled.
+(async () => {
+  if (process.env.TIER_ALERT_SCHEDULER_DISABLED === "true") {
+    logger.info("tier-alert-scheduler disabled via TIER_ALERT_SCHEDULER_DISABLED");
+    return;
+  }
+
+  const { defaultSupplierTierAlertService } = await import(
+    "./services/supplierTierAlertService.js"
+  );
+  if (!defaultSupplierTierAlertService.isEnabled()) {
+    logger.info("tier-alert-scheduler skipped: supplier tier alert service is disabled");
+    return;
+  }
+
+  const { createTierAlertScheduler } = await import("./scheduler/tierAlertScheduler.js");
+  if (lifecycle.isShuttingDown) return;
+  const scheduler = createTierAlertScheduler({
+    runIntervalMs: Number(process.env.TIER_ALERT_INTERVAL_MS) || undefined,
+    onAlert: (alert) => {
+      logger.warn(
+        { supplierId: alert.supplierId, tier: alert.toTier },
+        "supplier tier alert",
+      );
+    },
+  });
+  lifecycle.registerStop("tier-alert-scheduler", () => scheduler.stop());
+  scheduler.start();
+  logger.info("tier-alert-scheduler started");
+})();
+
+// Runs the SOC2 access-review worker; set ACCESS_REVIEW_WORKER_DISABLED=true to skip.
+(async () => {
+  if (process.env.ACCESS_REVIEW_WORKER_DISABLED === "true") {
+    logger.info("access-review-worker disabled via ACCESS_REVIEW_WORKER_DISABLED");
+    return;
+  }
+
+  const { startAccessReviewWorker, stopAccessReviewWorker } = await import(
+    "./scheduler/accessReviewWorker.js"
+  );
+  if (lifecycle.isShuttingDown) return;
+  lifecycle.registerStop("access-review", stopAccessReviewWorker);
+  startAccessReviewWorker();
+  logger.info("access-review-worker started");
+})();
 
 // Validate pinned escrow contract hash on startup
 const pinnedHash = escrowMigrationState.getPinnedHash();
@@ -32,6 +103,7 @@ if (pinnedHash) {
 
 const app = createApp({
   requestTracker: lifecycle.trackRequests,
+  isShuttingDown: () => lifecycle.isShuttingDown,
   enableDocs: true,
   // Test-only routes (/__test__/explode, /api/v1/test/auth) are available in
   // the automated test environment. Every other environment — staging and
@@ -64,8 +136,8 @@ if (process.env.FRAUD_DRIFT_ENABLED === "true") {
   const { startDisputeDeadlineScheduler, stopDisputeDeadlineScheduler } =
     await import("./scheduler/disputeDeadlineScheduler.js");
 
-  // Dynamically import admin routes to get the disputes map.
-  const { getDisputes } = await import("./routes/admin.js");
+  // Dynamically import the disputes router to get its in-memory state.
+  const { getDisputes } = await import("./routes/adminDisputes.js");
 
   if (lifecycle.isShuttingDown) return;
   lifecycle.registerStop("dispute-deadline", stopDisputeDeadlineScheduler);
@@ -133,25 +205,15 @@ if (process.env.FRAUD_DRIFT_ENABLED === "true") {
   }
 
   const { runOutboxRelayWorker, SqlOutboxStore } = await import("./services/outboxRelay.js");
+  const { createOutboxPublisherFromEnv } = await import("./services/outboxPublisher.js");
   const { getPool } = await import("./db/connection.js");
 
   if (lifecycle.isShuttingDown) return;
   const pool = getPool();
   const store = new SqlOutboxStore(pool);
 
-  // Default publish callback: log the event (production deployments replace
-  // this with a real publisher, e.g. Kafka producer or webhook dispatcher).
-  const publish = async (event: {
-    id: string;
-    event_type: string;
-    aggregate_id: string;
-    payload: unknown;
-  }) => {
-    logger.info(
-      { eventId: event.id, eventType: event.event_type, aggregateId: event.aggregate_id },
-      "outbox relay: publishing event",
-    );
-  };
+  const publisher = createOutboxPublisherFromEnv();
+  const publish = (event: Parameters<typeof publisher.publish>[0]) => publisher.publish(event);
 
   const controller = new AbortController();
   const worker = runOutboxRelayWorker(controller.signal, store, publish).catch((err: Error) => {
@@ -164,24 +226,104 @@ if (process.env.FRAUD_DRIFT_ENABLED === "true") {
   logger.info("outbox-relay worker started");
 })();
 
-// ─── DSR SLA Worker (#1424) ──────────────────────────────────────────────────
-// Polls the dsr_sla table and fires tiered GDPR deadline alerts at 7, 3, and
-// 1 day(s) remaining.  Enabled by default; set DSR_SLA_WORKER_DISABLED=true
-// to skip (e.g. in environments that run the alert pump separately).
-// Interval is configurable via DSR_SLA_INTERVAL_MS (default 60 000 ms / 1 min).
+// ─── Outbox Compaction Worker ────────────────────────────────────────────────
+// Periodically deletes acknowledged outbox_events rows older than the
+// configured retention window. Set OUTBOX_COMPACTION_DISABLED=true to skip.
 (async () => {
-  if (process.env.DSR_SLA_WORKER_DISABLED === "true") {
-    logger.info("dsr-sla worker disabled via DSR_SLA_WORKER_DISABLED");
+  if (process.env.OUTBOX_COMPACTION_DISABLED === "true") {
+    logger.info("outbox-compaction disabled via OUTBOX_COMPACTION_DISABLED");
     return;
   }
 
-  const { DsrSlaWorker } = await import("./scheduler/dsrSlaWorker.js");
+  const { runOutboxCompactionWorker, SqlOutboxCompactionStore } = await import(
+    "./scheduler/outboxCompactionWorker.js"
+  );
+  const { getPool } = await import("./db/connection.js");
+
+  if (lifecycle.isShuttingDown) return;
+  const pool = getPool();
+  const store = new SqlOutboxCompactionStore(pool);
+
+  const controller = new AbortController();
+  const worker = runOutboxCompactionWorker(controller.signal, store).catch((err: Error) => {
+    logger.error({ err }, "outbox compaction worker exited unexpectedly");
+  });
+  lifecycle.registerStop("outbox-compaction", async () => {
+    controller.abort();
+    await worker;
+  });
+  logger.info("outbox-compaction worker started");
+})();
+
+// ─── Hold Auto-Refund Worker (#1414) ─────────────────────────────────────────
+// Polls for refundable holds whose holdUntilMs has elapsed and issues automatic
+// refunds. Set HOLD_AUTO_REFUND_DISABLED=true to skip (e.g. for read-only
+// replicas or single-shot scripts). Shares the process-wide booking-intent
+// repository with the HTTP routes so worker-issued refunds are visible through
+// the API immediately.
+(async () => {
+  if (process.env.HOLD_AUTO_REFUND_DISABLED === "true") {
+    logger.info("hold-auto-refund worker disabled via HOLD_AUTO_REFUND_DISABLED");
+    return;
+  }
+
+  const { createHoldAutoRefundWorker } = await import(
+    "./scheduler/holdAutoRefundWorker.js"
+  );
+  const { bookingIntentContainer } = await import(
+    "./modules/booking-intents/bookingIntentContainer.js"
+// ─── Expiry Cleanup Worker (#1425) ──────────────────────────────────────────
+// Expires stale pending booking intents and soft-expires / deletes checkout
+// sessions whose TTL has passed.  Set EXPIRY_CLEANUP_DISABLED=true to skip.
+(async () => {
+  if (process.env.EXPIRY_CLEANUP_DISABLED === "true") {
+    logger.info("expiry-cleanup-worker disabled via EXPIRY_CLEANUP_DISABLED");
+    return;
+  }
+
+  const { runExpiryCleanupWorker } = await import("./scheduler/expiryCleanupWorker.js");
+  const { InMemoryBookingIntentRepository } = await import(
+    "./modules/booking-intents/booking-intent-repository.js"
+  );
+  const { InMemorySlotRepository } = await import("./modules/slots/slot-repository.js");
+  const { BookingIntentService } = await import(
+    "./modules/booking-intents/booking-intent-service.js"
+  );
+
   if (lifecycle.isShuttingDown) return;
 
-  const intervalMs = Number(process.env.DSR_SLA_INTERVAL_MS) || undefined;
-  const worker = new DsrSlaWorker({ intervalMs });
+  const worker = createHoldAutoRefundWorker(
+    {
+      bookingIntentService: bookingIntentContainer.bookingIntentService,
+      bookingIntentRepository: bookingIntentContainer.bookingIntentRepository,
+    },
+    {
+      intervalMs: Number(process.env.HOLD_AUTO_REFUND_INTERVAL_MS) || undefined,
+      batchSize: Number(process.env.HOLD_AUTO_REFUND_BATCH_SIZE) || undefined,
+      safetyThreshold: Number(process.env.HOLD_AUTO_REFUND_SAFETY_THRESHOLD) || undefined,
+    },
+  );
+
+  lifecycle.registerStop("hold-auto-refund", () => worker.stop());
   worker.start();
-  lifecycle.registerStop("dsr-sla", () => worker.stop());
+  logger.info("hold-auto-refund worker started");
+  const bookingIntentRepository = new InMemoryBookingIntentRepository();
+  const slotRepository = new InMemorySlotRepository();
+  const bookingIntentService = new BookingIntentService(bookingIntentRepository, slotRepository);
+
+  const controller = new AbortController();
+  const worker = runExpiryCleanupWorker(controller.signal, {
+    bookingIntentService,
+    bookingIntentRepository,
+  }).catch((err: Error) => {
+    logger.error({ err }, "expiry-cleanup-worker exited unexpectedly");
+  });
+
+  lifecycle.registerStop("expiry-cleanup", async () => {
+    controller.abort();
+    await worker;
+  });
+  logger.info("expiry-cleanup-worker started");
 })();
 
 // ─── Settlement Finality Reconciler (#804) ─────────────────────────────────
@@ -218,6 +360,119 @@ if (process.env.FRAUD_DRIFT_ENABLED === "true") {
   lifecycle.registerStop("settlement-reconciler", () => reconciler.stop());
 
   logger.info("settlement-reconciler started");
+})();
+
+// ─── Refundable Hold Sweeper (#1426) ─────────────────────────────────────────
+// Periodically scans for expired refundable holds and releases slot capacity
+// back to the marketplace.  Emits hold_released events that invalidate the
+// search cache.  Set REFUNDABLE_HOLD_SWEEPER_DISABLED=true to skip.
+if (process.env.REFUNDABLE_HOLD_SWEEPER_DISABLED === "true") {
+  logger.info("refundable-hold-sweeper disabled via REFUNDABLE_HOLD_SWEEPER_DISABLED");
+} else {
+  const sweepIntervalMs = Number(process.env.REFUNDABLE_HOLD_SWEEPER_INTERVAL_MS) || undefined;
+  const sweepController = new AbortController();
+  const sweepWorker = runRefundableHoldSweeper(
+    sweepController.signal,
+    { holdRepository: sharedHoldRepository, schedulingService: sharedSchedulingService },
+    { intervalMs: sweepIntervalMs },
+  ).catch((err: Error) => {
+    logger.error({ err }, "refundable-hold-sweeper exited unexpectedly");
+  });
+  lifecycle.registerStop("refundable-hold-sweeper", async () => {
+    sweepController.abort();
+    await sweepWorker;
+  });
+  logger.info(
+    { intervalMs: sweepIntervalMs ?? 5_000 },
+    "refundable-hold-sweeper started",
+  );
+}
+// ─── Timezone Drift Monitor (#1427) ─────────────────────────────────────────
+// Scans real slots (shared process-wide slot repository) for ambiguous or
+// missing timezone data and updates the tzDrift* gauges. Set
+// TZ_DRIFT_MONITOR_DISABLED=true to skip.
+(async () => {
+  if (process.env.TZ_DRIFT_MONITOR_DISABLED === "true") {
+    logger.info("tz-drift-monitor disabled via TZ_DRIFT_MONITOR_DISABLED");
+    return;
+  }
+
+  const { startTzDriftMonitor } = await import("./scheduler/tzDriftMonitorWiring.js");
+  const { slotRepository } = await import("./modules/booking-intents/bookingIntentContainer.js");
+
+  if (lifecycle.isShuttingDown) return;
+  startTzDriftMonitor(lifecycle, slotRepository);
+// ─── Escrow Event Listener ───────────────────────────────────────────────────
+// Polls escrow contract events and projects them onto local booking state with
+// Redis-backed cursor and idempotency stores. Starts only when
+// ESCROW_LISTENER_ENABLED=true and ESCROW_CONTRACT_ADDRESSES is non-empty.
+(async () => {
+  if (process.env.ESCROW_LISTENER_ENABLED !== "true") {
+    logger.info("escrow-listener disabled (set ESCROW_LISTENER_ENABLED=true to enable)");
+    return;
+  }
+
+  const { startEscrowListener } = await import("./scheduler/escrowListenerBootstrap.js");
+  if (lifecycle.isShuttingDown) return;
+
+  const listener = startEscrowListener({
+    env: process.env,
+    shouldStop: () => lifecycle.isShuttingDown,
+  });
+  if (!listener) return;
+
+  lifecycle.registerStop("escrow-listener", () => listener.stop());
+  logger.info({ instanceId: listener.instanceId }, "escrow-listener started");
+})();
+
+// ─── Treasury Balance Poller ─────────────────────────────────────────────────
+// Polls configured Stellar treasury accounts on Horizon and updates
+// treasury_balance_stroops, treasury_drain_severity, treasury_poll_failures_total,
+// and treasury_unknown_asset_total metrics. Starts only when TREASURY_ACCOUNTS
+// is configured.
+(async () => {
+  if (config.treasuryAccounts.length === 0) {
+    logger.info("treasury-balance-poller skipped: no TREASURY_ACCOUNTS configured");
+    return;
+  }
+
+  const horizonUrls =
+    config.horizonUrls && config.horizonUrls.length > 0
+      ? config.horizonUrls
+      : ["https://horizon.stellar.org"];
+
+  const { HorizonHostManager } = await import("./clients/horizon-host-manager.js");
+  const { createHorizonBalanceProvider } = await import(
+    "./services/horizonBalanceProvider.js"
+  );
+  const { TreasuryBalancePoller } = await import("./services/treasuryBalancePoller.js");
+
+  if (lifecycle.isShuttingDown) return;
+
+  const hostManager = new HorizonHostManager(horizonUrls);
+  const provider = createHorizonBalanceProvider(config.treasuryAccounts, hostManager);
+  const knownAssets =
+    config.treasuryFloors.length > 0
+      ? new Set(config.treasuryFloors.map((t) => t.asset))
+      : new Set(["XLM", "USDC"]);
+
+  const poller = new TreasuryBalancePoller(provider, {
+    pollIntervalMs: config.treasuryPollIntervalMs,
+    maxStalenessMs: config.treasuryMaxStalenessMs,
+    thresholds: [...config.treasuryFloors],
+    knownAssets,
+  });
+
+  lifecycle.registerStop("treasury-balance-poller", () => poller.stop());
+  poller.start();
+  logger.info(
+    {
+      accounts: config.treasuryAccounts.length,
+      pollIntervalMs: config.treasuryPollIntervalMs,
+      maxStalenessMs: config.treasuryMaxStalenessMs,
+    },
+    "treasury-balance-poller started",
+  );
 })();
 
 const PORT = config.port || 3001;

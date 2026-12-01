@@ -27,7 +27,7 @@ import { fairQueueBurnRateTotal, fairQueueWaitTimeSeconds } from "../metrics.js"
  *   - Keys are namespaced and identifiable in Redis
  *   - IP fallback works when auth headers are absent
  */
-export function generateRateLimitKey(req: Request | null | undefined): string {
+export function generateRateLimitKey(req: Partial<Request> | null | undefined): string {
   const safeReq = req && typeof req === 'object' ? (req as Partial<Request> & { auth?: { userId?: unknown }; user?: { sub?: unknown; id?: unknown }; apiKeyId?: unknown }) : undefined;
 
   // Header-based identity (x-chronopay-user-id) — highest priority
@@ -50,9 +50,16 @@ export function generateRateLimitKey(req: Request | null | undefined): string {
 
   // IP address fallback — hash to avoid IPv6 detection and ensure consistent length.
   // Blank and malformed values fall back to a stable anonymous identity instead of crashing.
-  const ip = getClientIp(safeReq as any);
+  const ip = getClientIp(safeReq);
   const ipHash = createHash('sha256').update(ip, 'utf8').digest('hex');
   return `rl:ip:${ipHash}`;
+}
+
+export function getPrincipalType(req: Request | null | undefined): 'user' | 'apiKey' | 'ip' {
+  const key = generateRateLimitKey(req);
+  if (key.startsWith('rl:user:')) return 'user';
+  if (key.startsWith('rl:apiKey:')) return 'apiKey';
+  return 'ip';
 }
 
 function isNonEmptyValue(value: unknown): boolean {
@@ -61,23 +68,13 @@ function isNonEmptyValue(value: unknown): boolean {
   return true;
 }
 
-// Helper to extract IP without referencing `req.ip` directly in the main function.
+// Express incorporates forwarded addresses into req.ip only through trust proxy.
 function getClientIp(req: Partial<Request> | undefined): string {
-  const anyReq = req as any;
-  const candidateIp = anyReq?.ip ?? anyReq?.socket?.remoteAddress ?? anyReq?.headers?.['x-forwarded-for'] ?? anyReq?.headers?.['x-real-ip'];
-
-  if (typeof candidateIp === 'string') {
-    const trimmed = candidateIp.trim();
-    return trimmed.length > 0 ? trimmed : 'anonymous';
-  }
-
-  if (Array.isArray(candidateIp) && candidateIp.length > 0) {
-    const first = candidateIp[0];
-    if (typeof first === 'string' && first.trim().length > 0) {
-      return first.trim();
+  for (const candidate of [req?.ip, req?.socket?.remoteAddress]) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim();
     }
   }
-
   return 'anonymous';
 }
 
@@ -111,8 +108,7 @@ export function createRateLimiter(
 /**
  * Auth-aware rate limiter.
  *
- * Place AFTER authentication middleware so that req.auth, req.user, or req.apiKeyId
- * are populated. Falls back to IP-based key when no identity present.
+ * Place AFTER authentication middleware so that req.auth, req.user, or req.apiKeyId are populated. Falls back to IP-based key when no identity present.
  *
  * Uses shared Redis store to ensure counters are consistent across routes and instances.
  *
@@ -136,7 +132,6 @@ export function createAuthAwareRateLimiter(
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     keyGenerator: generateRateLimitKey,
-    // @ts-expect-error - Auto-fixed by script
     store: rateLimitRedisStore,
     // Skip rate limiting in test environment to avoid flaky tests.
     // Also skip when a valid internal fair-queue bypass has been granted
@@ -157,9 +152,16 @@ export function createAuthAwareRateLimiter(
   const limiter = rateLimit(options);
 
   return ((req: Request, res: Response, next: import("express").NextFunction) => {
-    const tenantId = generateRateLimitKey(req);
-    fairQueueBurnRateTotal.labels(tenantId).inc();
-    fairQueueWaitTimeSeconds.labels(tenantId).observe(0);
+    // Label by principal type (user/apiKey/ip), never by raw user id.
+    // This keeps the label budget bounded and avoids exporting user ids.
+    const principalType = getPrincipalType(req);
+    const start = process.hrtime();
+    fairQueueBurnRateTotal.labels(principalType).inc();
+    res.once('finish', () => {
+      const [sec, nsec] = process.hrtime(start);
+      const elapsedSeconds = sec + nsec / 1e9;
+      fairQueueWaitTimeSeconds.labels(principalType).observe(elapsedSeconds);
+    });
     return limiter(req, res, next);
   }) as RateLimitRequestHandler;
 }

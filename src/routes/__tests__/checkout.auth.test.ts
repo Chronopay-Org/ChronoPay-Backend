@@ -35,11 +35,11 @@ const HMAC_SECRET = "checkout-webhook-hmac-secret-abc123";
 // In-memory repository
 // ---------------------------------------------------------------------------
 
-let sessionStore: Map<string, CheckoutSession>;
+let _sessionStore: Map<string, CheckoutSession>;
 
 function makeInMemoryRepo(): PgCheckoutSessionRepository {
   const store = new Map<string, CheckoutSession>();
-  sessionStore = store;
+  _sessionStore = store;
   return {
     create: async (session: CheckoutSession): Promise<CheckoutSession> => {
       store.set(session.id, { ...session });

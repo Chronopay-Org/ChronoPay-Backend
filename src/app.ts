@@ -1,24 +1,30 @@
 import { createRequire } from "node:module";
+import { constantTimeEquals } from "./utils/constantTimeEquals.js";
 import fs from "node:fs";
 import path from "node:path";
 import express, { type Request, type Response } from "express";
 import { getCORSConfig, validateCORSConfig } from "./config/cors.js";
 import { createCORSMiddleware } from "./middleware/cors.js";
 import { requireApiKey } from "./middleware/apiKeyAuth.js";
+import { requestIdMiddleware } from "./middleware/requestId.js";
 import { parseCookies } from "./middleware/cookieParser.js";
 import { authenticateTokenIfPresent } from "./middleware/auth.middleware.js";
 import {
   genericErrorHandler,
   jsonParseErrorHandler,
   notFoundHandler,
-} from "./middleware/errorHandling.js";
-import { validateRequiredFields, validateBody } from "./middleware/validation.js";
+} from "./middleware/errorHandler.js";
 
 import { tracingMiddleware } from "./tracing/middleware.js";
-import { featureFlagContextMiddleware, requireFeatureFlag } from "./middleware/featureFlags.js";
 import { register, metricsMiddleware } from "./metrics.js";
 import { createContentNegotiationMiddleware } from "./middleware/contentNegotiation.js";
 import { createRequestLogger } from "./middleware/requestLogger.js";
+import { featureFlagContextMiddleware, initializeFeatureFlagsFromEnv } from "./middleware/featureFlags.js";
+import { configService } from "./config/config.service.js";
+import { createBookingIntentsRouter } from "./routes/booking-intents.js";
+import { AmountUtils } from "./utils/amount.js";
+import checkoutRouter from "./routes/checkout.js";
+import discountCurvesRouter from "./routes/discountCurves.js";
 import type { Pool } from "pg";
 import type { RedisClient } from "./cache/redisClient.js";
 import { checkReadiness, checkDb, checkRedis } from "./health/readiness.js";
@@ -31,7 +37,6 @@ function isTruthyEnvValue(value: string | undefined): boolean {
 }
 
 // Import routers
-import checkoutRouter from "./routes/checkout.js";
 import {
   setCheckoutPaymentProvider,
 } from "./services/checkout.js";
@@ -49,6 +54,7 @@ import fraudModelsRouter from "./routes/fraudModels.js";
 import flagRolloutsRouter from "./routes/flagRollouts.js";
 import redactionPolicyRouter from "./routes/redactionPolicy.js";
 import { gdprExportRouter } from "./routes/gdprExport.js";
+import { gdprErasureRouter } from "./routes/gdprErasure.js";
 import { createNotificationsRouter } from "./routes/notifications.js";
 import reputationRouter from "./routes/reputation.js";
 import partnerQuotaRouter from "./routes/partnerQuota.js";
@@ -56,6 +62,7 @@ import subscriptionRouter from "./routes/subscriptions.js";
 import { requireAdminToken } from "./middleware/authorization.js";
 import { listReputationEvents } from "./services/reputationWriteAudit.js";
 import slotsRouter from "./routes/slots.js";
+import graphqlRouter from "./routes/graphql.js";
 import {
   listReputationSnapshots,
   runSnapshotJob,
@@ -65,6 +72,7 @@ import {
 // Import modules
 export interface AppFactoryOptions {
   requestTracker?: express.RequestHandler;
+  isShuttingDown?: () => boolean;
   apiKey?: string;
   enableDocs?: boolean;
   enableTestRoutes?: boolean;
@@ -74,7 +82,17 @@ export interface AppFactoryOptions {
   dbPool?: Pick<Pool, "query"> | null;
   redisClient?: RedisClient | null;
   horizonContractService?: ContractService;
+  kycProvider?: import("./services/kycProvider.js").KycProvider;
 }
+
+const packageVersion = (() => {
+  try {
+    const metadata = createRequire(import.meta.url)("../package.json") as { version?: unknown };
+    return typeof metadata.version === "string" ? metadata.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
 
 let cachedSwaggerSpec: unknown | null = null;
 
@@ -249,6 +267,8 @@ export function createApp(options: AppFactoryOptions = {}) {
   }
 
   // 0. Global Middleware
+  // Request ids must be resolved before anything that logs or echoes them.
+  app.use(requestIdMiddleware);
   app.use(tracingMiddleware);
   app.use(metricsMiddleware);
   app.use(featureFlagContextMiddleware);
@@ -275,7 +295,6 @@ export function createApp(options: AppFactoryOptions = {}) {
   );
   app.use(express.urlencoded({ extended: true, limit: "100kb" }));
   app.use(parseCookies);
-  app.use(metricsMiddleware);
   app.use(createRequestLogger());
 
   // ── Impersonation session recorder ────────────────────────────────────────
@@ -301,7 +320,7 @@ export function createApp(options: AppFactoryOptions = {}) {
     const responseBody: Record<string, unknown> = {
       ...health,
       timestamp: new Date().toISOString(),
-      version: "1.0.0",
+      version: packageVersion,
     };
 
     if (options.horizonContractService) {
@@ -319,7 +338,10 @@ export function createApp(options: AppFactoryOptions = {}) {
   });
 
   app.get("/ready", (_req, res) => {
-    res.json({
+    if (options.isShuttingDown?.()) {
+      return res.status(503).json({ status: "draining" });
+    }
+    return res.json({
       status: "ready",
       service: "chronopay-backend",
       timestamp: new Date().toISOString(),
@@ -354,7 +376,23 @@ export function createApp(options: AppFactoryOptions = {}) {
   });
 
   // Metrics
-  app.get("/metrics", async (_req, res) => {
+  const metricsAuthToken = process.env.METRICS_AUTH_TOKEN;
+  const metricsPublic = isTruthyEnvValue(process.env.METRICS_PUBLIC);
+  if (nodeEnv === "production" && !metricsAuthToken && !metricsPublic) {
+    throw new Error(
+      "METRICS_AUTH_TOKEN must be set in production unless METRICS_PUBLIC=true is set explicitly.",
+    );
+  }
+
+  app.get("/metrics", async (req, res) => {
+    if (metricsAuthToken) {
+      const header = req.header("authorization") ?? "";
+      const presented = header.startsWith("Bearer ") ? header.slice(7) : "";
+      if (!presented || !constantTimeEquals(presented, metricsAuthToken)) {
+        res.set("WWW-Authenticate", "Bearer");
+        return res.status(401).json({ success: false, error: "Unauthorized" });
+      }
+    }
     try {
       res.set("Content-Type", register.contentType);
       res.end(await register.metrics());
@@ -479,6 +517,9 @@ export function createApp(options: AppFactoryOptions = {}) {
 
   // 3c. GDPR Export Routes
   app.use("/api/v1/gdpr/export", gdprExportRouter);
+
+  // 3c-i. GDPR Erasure Routes
+  app.use("/api/v1/gdpr/erase", gdprErasureRouter);
   
   // 3c. Legal Holds Routes
   app.use("/api/v1/admin", legalHoldRouter);
@@ -499,9 +540,14 @@ export function createApp(options: AppFactoryOptions = {}) {
   // registerWebhookRoutes() is the single registration path for provider
   // webhooks (HMAC-verified). The default router mounted below only carries
   // the admin-token-protected idempotency endpoints (#1307).
-  registerWebhookRoutes(app);
+  registerWebhookRoutes(app, { kycProvider: options.kycProvider });
   app.use("/api/v1", webhookRoutes);
 
+  // ── Booking intents routes ─────────────────────────────────────────────────
+  app.use("/api/v1/booking-intents", createBookingIntentsRouter());
+  app.use("/api/v1/checkout", checkoutRouter);
+  app.use("/api/v1/discount-curves", discountCurvesRouter);
+  app.use("/api/v1/graphql", graphqlRouter);
   // 6. Notification Routes (SMS)
   // The router enforces its own authentication (requireAuthenticatedActor),
   // feature flag, rate limiting and validation — never bypass it with an

@@ -34,6 +34,7 @@ import {
 import { isAppError } from "../errors/AppError.js";
 import { InMemoryBookingIntentRepository } from "../modules/booking-intents/booking-intent-repository.js";
 import { InMemorySlotRepository } from "../modules/slots/slot-repository.js";
+import { bookingIntentContainer } from "../modules/booking-intents/bookingIntentContainer.js";
 import { logger } from "../utils/logger.js";
 import { FraudScorer } from "../services/fraudScorer.js";
 import { payloadLimit, ROUTE_PAYLOAD_LIMITS } from "../middleware/payloadLimit.js";
@@ -45,11 +46,18 @@ export function createBookingIntentsRouter(
   } = {},
 ) {
   const router = Router();
-  // ─── Repositories (replace with DB layer in production) ────────────────────
+  // ─── Repositories ───────────────────────────────────────────────────────────
+  // When called with no arguments (the default from app.ts) we use the
+  // process-wide singleton from bookingIntentContainer so that the HTTP routes
+  // and the hold auto-refund worker share the same in-memory state.
+  // Tests that need isolated state pass their own repository instances.
   const bookingIntentRepository =
-    options.bookingIntentRepository ?? new InMemoryBookingIntentRepository();
-  const slotRepository = options.slotRepository ?? new InMemorySlotRepository();
-  const bookingIntentService = new BookingIntentService(bookingIntentRepository, slotRepository);
+    options.bookingIntentRepository ?? bookingIntentContainer.bookingIntentRepository;
+  const slotRepository = options.slotRepository ?? bookingIntentContainer.slotRepository;
+  const bookingIntentService =
+    options.bookingIntentRepository != null || options.slotRepository != null
+      ? new BookingIntentService(bookingIntentRepository, slotRepository)
+      : bookingIntentContainer.bookingIntentService;
 
   function handleServiceError(error: unknown, res: Response): void {
     if (error instanceof BookingIntentError) {
@@ -99,6 +107,9 @@ export function createBookingIntentsRouter(
     // expanding the public request contract.
     captureRequestBody,
     validateBody(CreateBookingIntentBodySchema),
+    // Ordering requirement: must run after requireAuthenticatedActor so
+    // idempotencyMiddleware can namespace Idempotency-Key entries by the
+    // verified caller (req.auth.userId) instead of a global key.
     idempotencyMiddleware,
     createAuthAwareRateLimiter(),
     auditMiddleware("CREATE_BOOKING_INTENT"),
@@ -389,7 +400,14 @@ export function createBookingIntentsRouter(
     auditMiddleware("AUTO_REFUND_HOLD"),
     async (req: Request, res: Response): Promise<void> => {
       try {
-        const intent = await bookingIntentService.autoRefundHold(req.params.id);
+        // Admin-only endpoint: allow an explicit `force: true` body flag to
+        // refund a hold before its holdUntilMs deadline. The worker path never
+        // passes force, so it keeps the strict expiry guard.
+        const force =
+          req.body !== null &&
+          typeof req.body === "object" &&
+          (req.body as { force?: unknown }).force === true;
+        const intent = await bookingIntentService.autoRefundHold(req.params.id, { force });
         res.status(200).json({
           success: true,
           intent,

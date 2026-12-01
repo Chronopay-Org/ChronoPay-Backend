@@ -1470,7 +1470,7 @@ export class HorizonContractClient implements IContractClient {
     let quotedDestStroops: bigint;
     try {
       quotedDestStroops = BigInt(AmountUtils.parseFromMajorString(bestRecord.destination_amount, "XLM"));
-    } catch (err) {
+    } catch {
       quotedDestStroops = BigInt(Math.trunc(quotedDestAmountNum * 1e7 + 1e-12));
     }
     const minDestStroops = (quotedDestStroops * BigInt(10000 - toleranceBps)) / BigInt(10000);

@@ -1,6 +1,7 @@
 import os from "os";
 
 export type NodeEnv = "development" | "test" | "production";
+export type QuotaFailMode = "open" | "closed";
 
 export interface EncryptionKey {
   id: string;
@@ -21,12 +22,19 @@ export type IdempotencyRedisEncryptionConfig =
       decryptionKeys: readonly EncryptionKey[];
     };
 
+export interface TreasuryFloorConfig {
+  asset: string;
+  floor: number;
+  hysteresis?: number;
+}
+
 export interface EnvConfig {
   nodeEnv: NodeEnv;
   port: number;
   redisUrl: string;
   rateLimitWindowMs: number;
   rateLimitMax: number;
+  quotaFailMode: QuotaFailMode;
   trustProxy: boolean;
   /**
    * Explicit opt-in for test-only routes (e.g. /__test__/explode, /api/v1/test/auth).
@@ -37,13 +45,15 @@ export interface EnvConfig {
   webhookSecret?: string;
   jwtIssuer?: string;
   jwtAudience?: string;
-  corsAllowedOrigins?: string[];
+  corsAllowedOrigins: readonly string[];
   /** Stellar Horizon base URLs (comma-separated, first is primary) */
   horizonUrls?: string[];
   /** Stellar network passphrase used to identify the target network */
   networkPassphrase?: string;
   /** Pinned hash for the current active escrow contract */
   escrowContractHash?: string;
+  /** Public base URL for generating download links (GDPR/audit exports). */
+  appUrl?: string;
   /** Secret used to verify the internal fair-queue rate-limit bypass HMAC signature. */
   internalOverrideSecret?: string;
   /** Previous secret for zero-downtime rotation of the bypass signing key. */
@@ -63,6 +73,40 @@ export interface EnvConfig {
    * Default: enabled when NODE_ENV=production, disabled otherwise.
    */
   mfaRequiredForRefunds: boolean;
+  /**
+   * Static bearer token required to scrape /metrics. When unset, /metrics is
+   * unauthenticated outside production.
+   */
+  metricsAuthToken?: string;
+  /**
+   * Explicit opt-out allowing an unauthenticated /metrics endpoint in production.
+   * Must be set to true when METRICS_AUTH_TOKEN is not configured in production.
+   */
+  metricsPublic: boolean;
+  /**
+   * Optional AES-256-GCM encryption of idempotency payloads stored in Redis.
+   * See docs/security/redis-encryption.md. Disabled unless
+   * IDEMPOTENCY_REDIS_ENCRYPTION_ENABLED is truthy.
+   */
+  idempotencyRedisEncryption: IdempotencyRedisEncryptionConfig;
+   * When true, honour `x-region` and `x-data-region` headers if the request
+   * also supplies a valid `x-edge-secret` matching `RESIDENCY_EDGE_SECRET`.
+   * Default: false (both headers are ignored).
+   */
+  residencyTrustRegionHeaders: boolean;
+  /**
+   * Shared secret expected in `x-edge-secret` when `RESIDENCY_TRUST_REGION_HEADERS`
+   * is enabled. Compared using constant-time equality.
+   */
+  residencyEdgeSecret?: string;
+  /** Comma-separated Stellar treasury account IDs to poll on Horizon. */
+  treasuryAccounts: readonly string[];
+  /** Per-asset floor thresholds parsed from TREASURY_FLOORS_JSON. */
+  treasuryFloors: readonly TreasuryFloorConfig[];
+  /** Polling interval (ms) for the treasury balance poller. Default 30 000. */
+  treasuryPollIntervalMs: number;
+  /** Max age (ms) before treasury balance readings are considered stale. Default 120 000. */
+  treasuryMaxStalenessMs: number;
 }
 
 export class EnvValidationError extends Error {
@@ -90,6 +134,7 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     issues,
   );
   const rateLimitMax = parsePositiveInteger(env.RATE_LIMIT_MAX, "RATE_LIMIT_MAX", 100, issues);
+  const quotaFailMode = parseQuotaFailMode(env.QUOTA_FAIL_MODE, issues);
   const trustProxy = parseBoolean(env.TRUST_PROXY, "TRUST_PROXY", false, issues);
   const enableTestRoutes = parseBoolean(
     env.ENABLE_TEST_ROUTES,
@@ -115,6 +160,7 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
 
   const networkPassphrase = parseOptionalString(env.STELLAR_NETWORK_PASSPHRASE);
   const escrowContractHash = parseOptionalString(env.ESCROW_CONTRACT_HASH);
+  const appUrl = parseOptionalString(env.APP_URL);
 
   const internalOverrideSecret = parseOptionalString(env.INTERNAL_OVERRIDE_SECRET);
   const internalOverrideSecretPrev = parseOptionalString(env.INTERNAL_OVERRIDE_SECRET_PREV);
@@ -151,9 +197,42 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     issues,
   );
 
+  const metricsAuthToken = parseOptionalString(env.METRICS_AUTH_TOKEN);
+  const metricsPublic = parseBoolean(env.METRICS_PUBLIC, "METRICS_PUBLIC", false, issues);
+  if (nodeEnv === "production" && metricsAuthToken === undefined && !metricsPublic) {
+    issues.push(
+      "METRICS_AUTH_TOKEN must be set in production. Set METRICS_PUBLIC=true to explicitly allow an unauthenticated /metrics endpoint.",
+    );
+  }
+
+  const residencyTrustRegionHeaders = parseBoolean(
+    env.RESIDENCY_TRUST_REGION_HEADERS,
+    "RESIDENCY_TRUST_REGION_HEADERS",
+    false,
+    issues,
+  );
+  const residencyEdgeSecret = parseOptionalString(env.RESIDENCY_EDGE_SECRET);
+
   const idempotencyProcessingLockTtlSeconds = parseOptionalPositiveInteger(
     env.IDEMPOTENCY_PROCESSING_LOCK_TTL_SECONDS,
     "IDEMPOTENCY_PROCESSING_LOCK_TTL_SECONDS",
+    issues,
+  );
+
+  const idempotencyRedisEncryption = parseIdempotencyRedisEncryption(env, issues);
+
+  const treasuryAccounts = parseStringList(env.TREASURY_ACCOUNTS);
+  const treasuryFloors = parseTreasuryFloorsJson(env.TREASURY_FLOORS_JSON, issues);
+  const treasuryPollIntervalMs = parsePositiveInteger(
+    env.TREASURY_POLL_INTERVAL_MS,
+    "TREASURY_POLL_INTERVAL_MS",
+    30_000,
+    issues,
+  );
+  const treasuryMaxStalenessMs = parsePositiveInteger(
+    env.TREASURY_MAX_STALENESS_MS,
+    "TREASURY_MAX_STALENESS_MS",
+    120_000,
     issues,
   );
 
@@ -167,6 +246,7 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     redisUrl,
     rateLimitWindowMs,
     rateLimitMax,
+    quotaFailMode,
     trustProxy,
     enableTestRoutes,
     timeoutMs,
@@ -177,6 +257,7 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     horizonUrls,
     networkPassphrase,
     escrowContractHash,
+    appUrl,
     internalOverrideSecret,
     internalOverrideSecretPrev,
     internalBypassToleranceMs,
@@ -185,7 +266,26 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     mfaWindowPeriods,
     mfaChallengeTtlSec,
     mfaRequiredForRefunds,
+    metricsAuthToken,
+    metricsPublic,
+    idempotencyRedisEncryption,
+    residencyTrustRegionHeaders,
+    residencyEdgeSecret,
+    treasuryAccounts,
+    treasuryFloors,
+    treasuryPollIntervalMs,
+    treasuryMaxStalenessMs,
   };
+}
+
+function parseQuotaFailMode(rawValue: string | undefined, issues: string[]): QuotaFailMode {
+  if (rawValue === undefined) return "open";
+
+  const value = rawValue.trim();
+  if (value === "open" || value === "closed") return value;
+
+  issues.push("QUOTA_FAIL_MODE must be one of: open, closed.");
+  return "open";
 }
 
 function parseNodeEnv(rawValue: string | undefined, issues: string[]): NodeEnv {
@@ -337,6 +437,106 @@ function parseOptionalString(rawValue: string | undefined): string | undefined {
   return val;
 }
 
+const IDEMPOTENCY_ENCRYPTION_KEY_BYTES = 32;
+
+/**
+ * Decode a base64 encryption key and require it to be exactly 32 bytes.
+ *
+ * Only canonical (padded) base64 is accepted, because Buffer.from(..., "base64")
+ * silently skips invalid characters. The key material is never included in the
+ * reported issue, only its name and decoded length.
+ */
+function parseEncryptionKeyBytes(rawValue: string, label: string, issues: string[]): Buffer | undefined {
+  const decoded = Buffer.from(rawValue, "base64");
+
+  if (rawValue === "" || decoded.toString("base64") !== rawValue) {
+    issues.push(`${label} must be valid base64.`);
+    return undefined;
+  }
+
+  if (decoded.length !== IDEMPOTENCY_ENCRYPTION_KEY_BYTES) {
+    issues.push(
+      `${label} must decode to exactly ${IDEMPOTENCY_ENCRYPTION_KEY_BYTES} bytes (got ${decoded.length}).`,
+    );
+    return undefined;
+  }
+
+  return decoded;
+}
+
+function parseIdempotencyRedisEncryption(
+  env: NodeJS.ProcessEnv,
+  issues: string[],
+): IdempotencyRedisEncryptionConfig {
+  const enabledKey = "IDEMPOTENCY_REDIS_ENCRYPTION_ENABLED";
+  const activeKeyIdName = "IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY_ID";
+  const activeKeyName = "IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY";
+  const previousKeysName = "IDEMPOTENCY_REDIS_ENCRYPTION_PREVIOUS_KEYS";
+
+  const enabled = parseBoolean(env[enabledKey], enabledKey, false, issues);
+  const activeKeyId = parseOptionalString(env[activeKeyIdName]);
+  const activeKeyRaw = parseOptionalString(env[activeKeyName]);
+  const previousKeysRaw = parseOptionalString(env[previousKeysName]);
+
+  if (enabled) {
+    if (activeKeyId === undefined) {
+      issues.push(`${activeKeyIdName} is required when ${enabledKey} is true.`);
+    }
+    if (activeKeyRaw === undefined) {
+      issues.push(`${activeKeyName} is required when ${enabledKey} is true.`);
+    }
+  }
+
+  // Validate whatever was provided, even while disabled, so a malformed key is
+  // caught at startup rather than the day encryption is switched on.
+  let activeKey: EncryptionKey | null = null;
+  if (activeKeyRaw !== undefined) {
+    const value = parseEncryptionKeyBytes(activeKeyRaw, activeKeyName, issues);
+    if (value && activeKeyId !== undefined) {
+      activeKey = { id: activeKeyId, value };
+    }
+  }
+
+  const seenIds = new Set<string>();
+  if (activeKeyId !== undefined) {
+    seenIds.add(activeKeyId);
+  }
+
+  const previousKeys: EncryptionKey[] = [];
+  for (const entry of parseStringList(previousKeysRaw)) {
+    const separator = entry.indexOf(":");
+    const id = separator === -1 ? "" : entry.slice(0, separator).trim();
+    const rawKey = separator === -1 ? "" : entry.slice(separator + 1).trim();
+
+    if (id === "" || rawKey === "") {
+      issues.push(`${previousKeysName} entries must use the format key-id:base64-key.`);
+      continue;
+    }
+
+    if (seenIds.has(id)) {
+      issues.push(`${previousKeysName} contains duplicate key id '${id}'.`);
+      continue;
+    }
+    seenIds.add(id);
+
+    const value = parseEncryptionKeyBytes(rawKey, `${previousKeysName} key '${id}'`, issues);
+    if (value) {
+      previousKeys.push({ id, value });
+    }
+  }
+
+  // The active key must stay decryptable, and previous keys cover the rotation window.
+  const decryptionKeys: EncryptionKey[] = activeKey ? [activeKey, ...previousKeys] : previousKeys;
+
+  if (enabled && activeKey) {
+    return { enabled: true, algorithm: "aes-256-gcm", activeKey, decryptionKeys };
+  }
+
+  // Disabled, or enabled with invalid input (already recorded in `issues`, which
+  // makes loadEnvConfig throw before this value is used).
+  return { enabled: false, algorithm: "aes-256-gcm", activeKey: null, decryptionKeys };
+}
+
 function parseStringList(rawValue: string | undefined): string[] {
   if (rawValue === undefined) return [];
   return rawValue.split(",").map((s) => s.trim()).filter((s) => s.length > 0);
@@ -396,4 +596,96 @@ function _parseFloat01(rawValue: string | undefined, key: string, defaultValue: 
     return defaultValue;
   }
   return parsed;
+}
+
+function parseTreasuryFloorsJson(
+  rawValue: string | undefined,
+  issues: string[],
+): TreasuryFloorConfig[] {
+  if (rawValue === undefined) return [];
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) return [];
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : "invalid JSON";
+    issues.push(`TREASURY_FLOORS_JSON must be valid JSON (${detail}).`);
+    return [];
+  }
+
+  const results: TreasuryFloorConfig[] = [];
+
+  if (Array.isArray(parsed)) {
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i];
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        issues.push(`TREASURY_FLOORS_JSON[${i}] must be an object with 'asset' and 'floor'.`);
+        continue;
+      }
+      const record = item as Record<string, unknown>;
+      const asset = typeof record.asset === "string" ? record.asset.trim() : "";
+      if (asset.length === 0) {
+        issues.push(`TREASURY_FLOORS_JSON[${i}].asset must be a non-empty string.`);
+        continue;
+      }
+      const floor = record.floor;
+      if (typeof floor !== "number" || !Number.isFinite(floor) || floor < 0) {
+        issues.push(`TREASURY_FLOORS_JSON[${i}].floor must be a non-negative finite number.`);
+        continue;
+      }
+      const hysteresis = record.hysteresis;
+      if (hysteresis !== undefined) {
+        if (typeof hysteresis !== "number" || !Number.isFinite(hysteresis) || hysteresis < 0 || hysteresis > 1) {
+          issues.push(`TREASURY_FLOORS_JSON[${i}].hysteresis must be a number between 0 and 1.`);
+          continue;
+        }
+      }
+      results.push(hysteresis !== undefined ? { asset, floor, hysteresis } : { asset, floor });
+    }
+    return results;
+  }
+
+  if (typeof parsed === "object" && parsed !== null) {
+    for (const [rawAsset, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const asset = rawAsset.trim();
+      if (asset.length === 0) {
+        issues.push("TREASURY_FLOORS_JSON contains an empty asset key.");
+        continue;
+      }
+      if (typeof value === "number") {
+        if (!Number.isFinite(value) || value < 0) {
+          issues.push(`TREASURY_FLOORS_JSON.${asset} must be a non-negative finite number.`);
+          continue;
+        }
+        results.push({ asset, floor: value });
+      } else if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        const floor = record.floor;
+        if (typeof floor !== "number" || !Number.isFinite(floor) || floor < 0) {
+          issues.push(`TREASURY_FLOORS_JSON.${asset}.floor must be a non-negative finite number.`);
+          continue;
+        }
+        const hysteresis = record.hysteresis;
+        if (hysteresis !== undefined) {
+          if (typeof hysteresis !== "number" || !Number.isFinite(hysteresis) || hysteresis < 0 || hysteresis > 1) {
+            issues.push(`TREASURY_FLOORS_JSON.${asset}.hysteresis must be a number between 0 and 1.`);
+            continue;
+          }
+        }
+        results.push(hysteresis !== undefined ? { asset, floor, hysteresis } : { asset, floor });
+      } else {
+        issues.push(
+          `TREASURY_FLOORS_JSON.${asset} must be a non-negative number or an object with 'floor'.`,
+        );
+      }
+    }
+    return results;
+  }
+
+  issues.push(
+    "TREASURY_FLOORS_JSON must be a JSON array of { asset, floor, hysteresis? } or an object mapping asset to floor.",
+  );
+  return [];
 }

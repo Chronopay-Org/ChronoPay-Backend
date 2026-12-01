@@ -47,8 +47,16 @@ Rate limiting is configured via environment variables:
 | `RATE_LIMIT_WINDOW_MS` | `900000` (15 minutes) | Time window for the sliding bucket |
 | `RATE_LIMIT_MAX` | `100` | Maximum requests per window per principal |
 | `TRUST_PROXY` | `false` | When `true`, `req.ip` uses `X-Forwarded-For` (behind load balancer) |
+| `QUOTA_FAIL_MODE` | `open` | Partner quota store failure behavior: `open` allows the request; `closed` returns `503 Service Unavailable` |
 
-All three are exposed via `ConfigService` and validated at startup.
+These settings are exposed via `ConfigService` and validated at startup. The
+quota fail mode accepts only `open` or `closed`; the default preserves the
+existing fail-open behavior.
+
+In `closed` mode, a failed partner quota check returns the standard
+`DEPENDENCY_UNAVAILABLE` error envelope with `Retry-After: 30` and does not
+continue to the route handler. In either mode, failures increment
+`partner_quota_check_failures_total`, labelled by the selected `mode`.
 
 ## Usage
 
@@ -124,7 +132,9 @@ Different principal types are isolated: a user cannot switch to an API key mid-s
 
 ### Trust Proxy and IP Spoofing
 
-When `TRUST_PROXY=true`, the application uses `X-Forwarded-For` to determine client IP. Ensure this setting is enabled **only** if you are behind a trusted load balancer that sanitizes the header. Otherwise, clients can spoof their IP to bypass limits.
+Set `TRUST_PROXY=true` when deploying behind a trusted load balancer that
+replaces incoming forwarding headers. Express then resolves `req.ip` through
+the trusted proxy. The limiter uses that value or the socket address directly.
 
 ### Shared Store Across Instances
 

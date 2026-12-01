@@ -4,7 +4,7 @@ ChronoPay can optionally encrypt idempotency payloads before writing them to Red
 
 ## What is encrypted
 
-- The full idempotency state stored at `idempotency:req:<Idempotency-Key>`.
+- The full idempotency state stored at `idempotency:req:<sha256(principal|method|route|key)>` (see `src/middleware/idempotencyStorageKey.ts`; the storage key is namespaced per verified caller and hashed, so the raw `Idempotency-Key`, user IDs and IPs never appear in Redis key names).
 - Both `processing` and `completed` records use the same envelope format when encryption is enabled.
 - The Redis key name is not encrypted.
 
@@ -50,6 +50,17 @@ IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY_ID=primary-2026-04
 IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY=<32-byte-base64>
 IDEMPOTENCY_REDIS_ENCRYPTION_PREVIOUS_KEYS=previous-2026-03:<32-byte-base64>
 ```
+
+## Startup validation
+
+These variables are parsed and validated when the configuration loads (`loadEnvConfig` in `src/config/env.ts`). Invalid values abort startup with an `EnvValidationError` that lists every problem. Error messages never contain key material.
+
+- `IDEMPOTENCY_REDIS_ENCRYPTION_ENABLED` accepts `true`, `false`, `1` or `0` (default `false`).
+- When enabled, both `IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY_ID` and `IDEMPOTENCY_REDIS_ENCRYPTION_ACTIVE_KEY` are required.
+- Every key must be valid base64 that decodes to exactly 32 bytes.
+- Each `IDEMPOTENCY_REDIS_ENCRYPTION_PREVIOUS_KEYS` entry must be `key-id:base64-key`. Duplicate key ids, including a previous key that reuses the active key id, are rejected.
+- Keys that are provided while encryption is disabled are still validated, and they remain available for decryption so existing encrypted records stay readable.
+- The active key is always included in the decryption set together with the previous keys.
 
 ## Rollout
 

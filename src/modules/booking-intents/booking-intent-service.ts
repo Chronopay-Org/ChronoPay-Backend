@@ -1,4 +1,5 @@
 import type { AuthContext } from "../../middleware/auth.js";
+import type { RefundableHoldRepository } from "../../scheduler/refundableHoldSweeper.js";
 import type { SlotRepository } from "../slots/slot-repository.js";
 import type {
   BookingIntentRecord,
@@ -116,6 +117,14 @@ export interface BookingIntentServiceOptions {
    * `cancellationPolicySnapshot`; defaults to the application singleton.
    */
   supplierOverrideStore?: SupplierCancellationOverrideStore;
+  /**
+   * Shared hold repository written to when a refundable_hold intent is
+   * created.  The sweeper loop reads from the same instance to find expired
+   * holds and release slot capacity.  When omitted no hold record is
+   * persisted (backward-compatible with tests that don't need sweep
+   * integration).
+   */
+  holdRepository?: RefundableHoldRepository;
 }
 
 export class BookingIntentError extends AppError {
@@ -150,6 +159,7 @@ export class BookingIntentService {
   private readonly strikeService: NoShowStrikeService;
   private readonly noShowGraceMsOption: number | undefined = undefined;
   private readonly graceWindowService: Pick<GraceWindowService, "resolve">;
+  private readonly holdRepository: RefundableHoldRepository | undefined;
 
   constructor(
     private readonly bookingIntentRepository: BookingIntentRepository,
@@ -183,6 +193,7 @@ export class BookingIntentService {
       }
       this.noShowGraceMsOption = Math.floor(options.noShowGraceMs);
     }
+    this.holdRepository = options.holdRepository;
   }
 
   /**
@@ -310,6 +321,14 @@ export class BookingIntentService {
     }
 
     const bookingType = input.bookingType ?? "standard";
+    if (bookingType === "refundable_hold") {
+      if (input.holdDeadlineMs === undefined || input.holdDeadlineMs === null) {
+        throw new BookingIntentError(400, "holdDeadlineMs is required for refundable_hold bookings.");
+      }
+      if (input.holdDeadlineMs <= this.nowMs()) {
+        throw new BookingIntentError(400, "holdDeadlineMs must be in the future for refundable_hold bookings.");
+      }
+    }
     const status = bookingType === "refundable_hold" ? "hold_placed" : "pending";
     const holdPlacedAt = bookingType === "refundable_hold" ? this.now() : undefined;
     const holdUntilMs = bookingType === "refundable_hold" ? input.holdDeadlineMs : undefined;
@@ -333,6 +352,19 @@ export class BookingIntentService {
     });
 
     this.schedulingService.reserveSlot(input.slotId);
+
+    // Register the hold in the shared repository so the sweeper can release
+    // expired holds and restore slot inventory automatically.
+    if (bookingType === "refundable_hold" && holdUntilMs !== undefined && this.holdRepository) {
+      this.holdRepository.create({
+        slotId: intent.slotId,
+        tenantId: (slot as { tenantId?: string }).tenantId,
+        customerId: actor.userId,
+        status: "active",
+        createdAt: this.nowMs(),
+        expiresAt: holdUntilMs,
+      });
+    }
 
     return intent;
   }
@@ -411,6 +443,15 @@ export class BookingIntentService {
     const canConfirm = intent.status === "pending" || intent.status === "hold_placed";
     if (!canConfirm) {
       throw new BookingIntentError(409, `Cannot confirm intent with status "${intent.status}".`);
+    }
+
+    if (
+      intent.bookingType === "refundable_hold" &&
+      intent.holdUntilMs !== undefined &&
+      intent.holdUntilMs <= this.nowMs()
+    ) {
+      await this.expireIntent(intentId);
+      throw new BookingIntentError(409, "Hold has expired.", ERROR_CODES.HOLD_EXPIRED.code);
     }
 
     return this.bookingIntentRepository.updateStatus(intentId, "confirmed");
@@ -686,11 +727,40 @@ export class BookingIntentService {
     return 0;
   }
 
-  async autoRefundHold(intentId: string): Promise<BookingIntentRecord> {
+  async autoRefundHold(
+    intentId: string,
+    options: { force?: boolean } = {},
+  ): Promise<BookingIntentRecord> {
     const intent = await this.bookingIntentRepository.findById(intentId);
     if (!intent) {
       throw new BookingIntentError(404, "Booking intent not found.");
     }
+
+    if (intent.bookingType !== "refundable_hold") {
+      throw new BookingIntentError(
+        409,
+        `Cannot auto-refund intent with booking type "${intent.bookingType ?? "standard"}"; only refundable holds are eligible.`,
+      );
+    }
+
+    if (intent.status !== "hold_placed") {
+      throw new BookingIntentError(
+        409,
+        `Cannot auto-refund intent with status "${intent.status}".`,
+      );
+    }
+
+    if (!options.force) {
+      const isExpired =
+        intent.holdUntilMs !== undefined && intent.holdUntilMs <= this.nowMs();
+      if (!isExpired) {
+        throw new BookingIntentError(
+          409,
+          "Refundable hold has not reached its holdUntilMs deadline yet.",
+        );
+      }
+    }
+
     const refundAmount = this.resolveIntentPrice(intent);
     const updated = await this.bookingIntentRepository.update(intentId, {
       status: "hold_refunded",

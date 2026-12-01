@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 
 
 import { defaultAuditLogger } from "../services/auditLogger.js";
-import type { VerifiedJwtPayload } from "../utils/jwt.js";
+import { verifyJwt, type VerifiedJwtPayload } from "../utils/jwt.js";
 import { configService } from "../config/config.service.js";
 import {
   getUserId,
@@ -17,6 +17,7 @@ import {
   type UserRole,
 } from "./rbac.js";
 
+export type ChronoPayRole = "customer" | "admin" | "professional" | "supplier";
 export type ChronoPayRole = UserRole;
 
 export interface AuthContext {
@@ -120,6 +121,63 @@ export function requireAuthenticatedActor(allowedRoles: ChronoPayRole[]) {
           ? "Authentication required."
           : "Invalid or expired token";
       return res.status(401).json({ success: false, error: message });
+    }
+  };
+}
+
+/**
+ * Best-effort authentication for routes where authentication is OPTIONAL
+ * (e.g. POST /api/v1/checkout/sessions).
+ *
+ * When a `Bearer` token is present and verifies against the configured JWT
+ * secrets, `req.auth` is attached exactly like `requireAuth()`. Missing,
+ * malformed or invalid tokens fall through unauthenticated — this middleware
+ * never rejects a request.
+ *
+ * Mount it BEFORE middleware that derives per-caller state from `req.auth`
+ * (such as `idempotencyMiddleware`, which namespaces Idempotency-Key entries by
+ * the verified principal). Enforcing REQUIRED authentication remains the job
+ * of `requireAuth()`.
+ */
+export function optionalAuth(expectedIssuer?: string) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const token = readBearerToken(req);
+      if (!token) {
+        next();
+        return;
+      }
+
+  const normalized = rawRole.trim().toLowerCase();
+  if (
+    normalized === "customer" ||
+    normalized === "admin" ||
+    normalized === "professional" ||
+    normalized === "supplier"
+  ) {
+    return normalized;
+  }
+      const payload = await verifyJwt(token, {
+        issuer: expectedIssuer ?? configService.jwtIssuer ?? undefined,
+      });
+
+      const userId = getUserId(payload);
+      if (!userId) {
+        next();
+        return;
+      }
+
+      req.auth = {
+        userId,
+        role: parseJwtRole(payload.role),
+        claims: payload,
+      };
+
+      next();
+    } catch {
+      // Invalid/expired token: treat as anonymous. Routes that REQUIRE auth
+      // must use requireAuth() instead.
+      next();
     }
   };
 }
